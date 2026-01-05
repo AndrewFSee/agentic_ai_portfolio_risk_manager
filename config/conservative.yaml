@@ -1,0 +1,319 @@
+# Conservative configuration for improved Sharpe ratio
+# 
+# Key changes from default.yaml:
+# 1. Higher uncertainty shrinkage (k=3.0) - reduces impact of noisy signals
+# 2. Lower turnover max (0.15) - reduces churn
+# 3. Higher transaction cost penalty (0.005) - discourages excessive trading
+# 4. Equal weight combination - don't trust noisy precision estimates
+# 5. Exposure gating enabled - scale to cash when confidence is low
+# 6. Adaptive rebalancing - respond to regime changes and structural breaks
+# 7. Regime detection - identify market conditions for adaptive response
+
+# =============================================================================
+# UNIVERSE
+# =============================================================================
+universe:
+  tickers:
+    - SPY
+    - QQQ
+    - GLD
+    - TLT
+    - IEF
+  reference_asset: SPY
+  include_cash: true  # Enable CASH asset for exposure gating
+
+# =============================================================================
+# DATA
+# =============================================================================
+data:
+  source: yfinance
+  start_date: "2005-01-01"
+  end_date: null
+  frequency: weekly
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES
+# =============================================================================
+features:
+  set: kalman_plus
+  return_lags: [1, 2, 4, 8, 12]
+  volatility_windows: [4, 12, 26, 52]
+  momentum_windows: [4, 12, 26]
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]
+      - [SPY, GLD]
+      - [TLT, IEF]
+  drawdown:
+    enabled: true
+    windows: [12, 26, 52]
+  macro:
+    enabled: false
+  kalman_features:
+    enabled: true
+    use_existing_filter: true
+    outputs:
+      - level
+      - velocity
+      - acceleration
+      - smoothed_return
+      - innovation
+      - uncertainty
+  wavelet_features:
+    enabled: false
+  additional_features:
+    enabled: true
+    spy_correlation_window: 12
+    term_spread_enabled: true
+
+# =============================================================================
+# MODELS
+# =============================================================================
+models:
+  # Use only Kalman - it's more stable than GBM for ETF timing
+  enabled_models:
+    - kalman
+    # - gbm  # Disabled: GBM adds noise without improving directional accuracy
+  kalman:
+    process_noise_velocity: 0.001
+    process_noise_acceleration: 0.0001
+    observation_noise: 0.02
+    use_acceleration: true
+    uncertainty_method: filter_covariance
+    sigma_floor: 0.005  # Higher floor for stability
+  gbm:
+    n_estimators: 50
+    max_depth: 3
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_lambda: 1.0
+    reg_alpha: 0.1
+    min_child_weight: 10
+    random_seed: 42
+    ensemble_size: 10
+    uncertainty_method: ensemble
+    sigma_floor: 0.001
+  bayesian:
+    n_samples: 100
+    n_chains: 2
+    warmup_samples: 50
+    random_seed: 42
+    sigma_floor: 0.001
+
+# =============================================================================
+# SIGNALS
+# =============================================================================
+signals:
+  # CHANGE: Use equal weight - don't trust precision estimates when IC is near zero
+  combination_method: equal_weight
+  
+  # CHANGE: Increase uncertainty shrinkage significantly
+  # mu_adj = mu / (1 + k * sigma_model)
+  # With k=3.0, a signal with sigma=0.02 gets shrunk by factor of 1/(1+0.06) = 0.94
+  uncertainty_shrinkage_k: 3.0
+  
+  # Clip extreme predictions
+  mu_clip_std: 2.5  # More aggressive clipping
+
+# =============================================================================
+# RISK ESTIMATION
+# =============================================================================
+risk:
+  covariance_method: ewma
+  ewma_halflife: 26  # Longer halflife for more stable covariance
+  shrinkage:
+    method: ledoit_wolf
+    target: constant_correlation
+  min_history: 52
+
+# =============================================================================
+# CONSTRAINTS - RELAXED
+# =============================================================================
+constraints:
+  net_exposure: 1.0
+  gross_leverage_max: 1.5
+  long_short_enabled: false
+  weight_min: 0.0
+  weight_max: 0.60
+  weight_min_short: -0.3
+  weight_max_long: 0.6
+  
+  # CHANGE: Increase volatility target - give optimizer more room
+  volatility_target_annual: 0.12  # 12% (was 10%)
+  
+  # CHANGE: Reduce turnover - less churn
+  turnover_max: 0.15  # 15% per week (was 25%)
+  
+  scenario_floor: -0.08
+  risk_contribution_max: 0.45
+  risk_contribution_enabled: false
+  cvar_enabled: false
+  cvar_alpha: 0.05
+  cvar_max: -0.10
+
+# =============================================================================
+# OPTIMIZER
+# =============================================================================
+optimizer:
+  risk_aversion: 1.0
+  
+  # CHANGE: Higher transaction cost penalty
+  transaction_cost_penalty: 0.005  # 0.5% (was 0.1%)
+  
+  use_uncertainty_adjustment: true
+  use_robust_optimization: false
+  robust_kappa: 0.5
+  solver: ECOS
+  solver_verbose: false
+  solver_max_iters: 10000
+  eps_abs: 0.000001
+  eps_rel: 0.000001
+  slack_penalty_turnover: 100.0  # Higher penalty for using slack
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress_testing:
+  scenarios:
+    equity_crash:
+      enabled: true
+      reference_asset: SPY
+      n_worst_weeks: 10
+    bond_crash:
+      enabled: true
+      reference_asset: TLT
+      n_worst_weeks: 10
+    inflation_shock:
+      enabled: true
+  repair:
+    enabled: true
+    method: proportional_scale
+    max_iterations: 10
+    scale_factor: 0.9
+
+# =============================================================================
+# REGIME DETECTION - ENABLED for adaptive rebalancing
+# =============================================================================
+regime:
+  enabled: true  # Enable regime detection for adaptive rebalancing
+  hmm_n_regimes: 3
+  hmm_lookback_weeks: 104
+  hmm_min_observations: 52
+  wasserstein_short_window: 12
+  wasserstein_long_window: 52
+  wasserstein_z_threshold: 2.0
+  risk_on_vol_scale: 1.0
+  sideways_vol_scale: 0.9
+  risk_off_vol_scale: 0.7
+  stress_vol_scale: 0.5
+  high_entropy_shrinkage: 1.5
+
+# =============================================================================
+# EXPOSURE GATING - ENABLED for cash allocation
+# =============================================================================
+exposure_gating:
+  enabled: true  # Scale to cash when confidence is low
+  low_threshold: 0.5
+  high_threshold: 2.0
+  min_exposure: 0.3
+
+# =============================================================================
+# ADAPTIVE REBALANCING - NEW
+# =============================================================================
+adaptive_rebalance:
+  enabled: true
+  
+  # Rebalance intervals
+  max_interval_weeks: 4  # Force rebalance at least every 4 weeks
+  min_interval_weeks: 1  # Cooldown between rebalances
+  
+  # Regime-based triggers
+  regime_change_enabled: true
+  regime_entropy_threshold: 0.8  # Trigger on high uncertainty
+  
+  # Structural break triggers
+  structural_break_enabled: true
+  wasserstein_z_threshold: 2.0  # Z-score threshold
+  
+  # Trend detection
+  trend_detection_enabled: true
+  trend_short_window: 4
+  trend_long_window: 12
+  trend_reversal_threshold: 0.7
+  
+  # Volatility triggers
+  volatility_trigger_enabled: true
+  volatility_spike_threshold: 1.5  # 50% above rolling avg
+  volatility_lookback: 26
+  
+  # Drawdown triggers
+  drawdown_trigger_enabled: true
+  drawdown_threshold: -0.10  # 10% drawdown
+  drawdown_lookback: 52
+  
+  # Portfolio drift
+  drift_trigger_enabled: true
+  drift_threshold: 0.15  # 15% total weight drift
+  
+  # Exposure adjustments
+  crisis_exposure_min: 0.3  # Scale down in crisis
+  trend_exposure_boost: 1.0  # No boost during trends (conservative)
+  neutral_exposure: 1.0
+
+# =============================================================================
+# EVALUATION
+# =============================================================================
+evaluation:
+  # Data splits (for legacy BacktestEngine v1)
+  train_ratio: 0.60
+  val_ratio: 0.20
+  test_ratio: 0.20
+  
+  # Minimum samples per split
+  min_train_periods: 52
+  min_val_periods: 26
+  min_test_periods: 26
+  
+  # Walk-forward settings
+  window_type: rolling
+  rolling_window_weeks: 156
+  
+  # Rebalance schedule
+  rebalance_day: friday
+  
+  # Model retraining frequency
+  retrain_frequency: 4
+  
+  # Random seed
+  random_seed: 42
+  
+  # Walk-forward split configuration (for BacktestEngineV2)
+  split:
+    train_window_weeks: 156  # 3 years rolling
+    val_window_weeks: 26
+    warmup_weeks: 52
+    rebalance_frequency: W-FRI
+  
+  # Sigma calibration configuration
+  calibration:
+    enabled: true
+    sigma_floor: 0.001
+    sigma_cap: 0.10
+    method: rms_match
+  
+  # Agent orchestration layer configuration
+  agents:
+    enabled: false
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+logging:
+  level: INFO
+  log_to_file: true
+  log_dir: logs
+  run_dir: runs

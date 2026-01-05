@@ -1,0 +1,168 @@
+# Sanity run configuration for Portfolio Risk Agent
+# Uses a short date range (2018-2020) for quick validation
+
+# =============================================================================
+# UNIVERSE
+# =============================================================================
+universe:
+  tickers:
+    - SPY
+    - QQQ
+    - GLD
+    - TLT
+    - IEF
+  reference_asset: SPY
+
+# =============================================================================
+# DATA - Short range for sanity run
+# =============================================================================
+data:
+  source: yfinance
+  start_date: "2017-01-01"  # Extra year for warmup/training
+  end_date: "2020-12-31"
+  frequency: weekly
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES - Minimal for speed
+# =============================================================================
+features:
+  return_lags: [1, 2, 4]
+  volatility_windows: [4, 12]
+  momentum_windows: [4, 12]
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]
+  drawdown:
+    enabled: true
+    windows: [12]
+  macro:
+    enabled: false
+
+# =============================================================================
+# MODELS - Fast settings
+# =============================================================================
+models:
+  enabled_models:
+    - gbm
+  gbm:
+    n_estimators: 50  # Reduced for speed
+    max_depth: 3
+    learning_rate: 0.1
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_weight: 5
+    reg_alpha: 0.1
+    reg_lambda: 1.0
+    random_state: 42
+    monotonic_constraints: {}
+    uncertainty_method: ensemble
+    uncertainty_n_estimators: 5  # Reduced for speed
+  kalman:
+    model_type: local_level
+    state_noise_ratio: 0.1
+    obs_noise_init: 0.02
+
+# =============================================================================
+# SIGNALS
+# =============================================================================
+signals:
+  combination_method: equal_weight
+  uncertainty_shrinkage_k: 1.0
+  mu_clip_std: 3.0
+
+# =============================================================================
+# RISK ESTIMATION
+# =============================================================================
+risk:
+  covariance_method: ewma
+  ewma_halflife: 12
+  shrinkage:
+    method: ledoit_wolf
+    target: constant_correlation
+  min_history: 26  # Reduced for short run
+
+# =============================================================================
+# CONSTRAINTS
+# =============================================================================
+constraints:
+  net_exposure: 1.0
+  gross_leverage_max: 1.5
+  long_short_enabled: false
+  weight_min: 0.0
+  weight_max: 0.6
+  weight_min_short: -0.3
+  weight_max_long: 0.6
+  volatility_target_annual: 0.10
+  turnover_max: 0.25
+  scenario_floor: -0.08
+  risk_contribution_max: 0.45
+  risk_contribution_enabled: false
+  cvar_enabled: false
+  cvar_alpha: 0.05
+  cvar_max: -0.10
+
+# =============================================================================
+# OPTIMIZER
+# =============================================================================
+optimizer:
+  risk_aversion: 1.0
+  transaction_cost_penalty: 0.001
+  use_uncertainty_adjustment: true
+  use_robust_optimization: false
+  robust_kappa: 0.5
+  solver: ECOS
+  solver_verbose: false
+  solver_max_iters: 5000
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress_testing:
+  scenarios:
+    equity_crash:
+      enabled: true
+      reference_asset: SPY
+      n_worst_weeks: 5  # Fewer for speed
+    bond_crash:
+      enabled: true
+      reference_asset: TLT
+      n_worst_weeks: 5
+    inflation_shock:
+      enabled: true
+  repair:
+    enabled: true
+    method: proportional_scale
+    max_iterations: 5
+    scale_factor: 0.9
+
+# =============================================================================
+# EVALUATION - Sanity run settings
+# =============================================================================
+evaluation:
+  train_ratio: 0.50
+  val_ratio: 0.25
+  test_ratio: 0.25
+  min_train_periods: 26  # Reduced for short data
+  min_val_periods: 13
+  min_test_periods: 13
+  window_type: expanding
+  rolling_window_weeks: 104
+  rebalance_day: friday
+  retrain_frequency: 8  # Retrain less frequently
+  random_seed: 42
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+logging:
+  level: INFO
+  format: text
+  artifacts_dir: artifacts/sanity_run
+  save_weights_history: true
+  save_returns_history: true
+  save_model_reports: true
+  save_constraint_violations: true
+  report_format: [json, markdown]

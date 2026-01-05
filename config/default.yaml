@@ -1,0 +1,381 @@
+# Default configuration for Portfolio Risk Agent
+
+# =============================================================================
+# UNIVERSE
+# =============================================================================
+universe:
+  tickers:
+    - SPY   # S&P 500 ETF
+    - QQQ   # Nasdaq 100 ETF
+    - GLD   # Gold ETF
+    - TLT   # Long-Term Treasury 20Y+ ETF
+    - IEF   # Intermediate Treasury 7-10Y ETF
+  
+  # Reference asset for correlation constraint (optional)
+  reference_asset: SPY
+
+# =============================================================================
+# DATA
+# =============================================================================
+data:
+  # Data source
+  source: yfinance
+  
+  # Date range for download
+  start_date: "2005-01-01"
+  end_date: null  # null means today
+  
+  # Rebalance frequency
+  frequency: weekly  # weekly, monthly
+  
+  # Paths
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES
+# =============================================================================
+features:
+  # Feature set preset: baseline, kalman_plus, wavelets_plus, all
+  set: kalman_plus
+  
+  # Lagged returns
+  return_lags: [1, 2, 4, 8, 12]  # weeks
+  
+  # Rolling volatility windows
+  volatility_windows: [4, 12, 26, 52]  # weeks
+  
+  # Rolling momentum windows
+  momentum_windows: [4, 12, 26]  # weeks
+  
+  # Cross-asset features
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]  # Equity-Bond spread
+      - [SPY, GLD]  # Equity-Gold spread
+      - [TLT, IEF]  # Long-Intermediate bond spread
+  
+  # Drawdown features
+  drawdown:
+    enabled: true
+    windows: [12, 26, 52]  # weeks
+  
+  # Macro placeholders (for future extension)
+  macro:
+    enabled: false
+    # When enabled, would include:
+    # - VIX levels/changes
+    # - Yield curve slope
+    # - Credit spreads
+    # - Economic indicators
+  
+  # Kalman-derived features (from constant-acceleration filter)
+  # Uses log-prices to extract trend and momentum signals
+  kalman_features:
+    enabled: true
+    use_existing_filter: true
+    outputs:
+      - level           # kf_smoothed_log_price
+      - velocity        # kf_velocity (trend slope)
+      - acceleration    # kf_acceleration
+      - smoothed_return # kf_level_t - kf_level_{t-1}
+      - innovation      # log_price_t - kf_level_t
+      - uncertainty     # sqrt(P_level) from state covariance
+  
+  # Wavelet denoising features (experimental)
+  # Uses PyWavelets for discrete wavelet transform
+  # NOTE: Disabled by default - requires causal implementation verification
+  wavelet_features:
+    enabled: true  # Set to true after verifying causal implementation
+    wavelet: db6    # Daubechies-6 wavelet
+    mode: per       # Periodic extension for boundary
+    levels: 3       # Decomposition levels
+    threshold_method: universal  # Safe universal threshold
+    threshold_scale: 0.5         # Conservative scaling
+    min_window: 52               # Minimum expanding window
+    outputs:
+      - denoised_return
+      - residual
+      - detail_energy
+  
+  # Additional cross-asset and time-series features
+  additional_features:
+    enabled: true
+    spy_correlation_window: 12  # weeks
+    term_spread_enabled: true   # TLT-IEF spread proxy
+
+# =============================================================================
+# MODELS
+# =============================================================================
+models:
+  # Which models to use
+  enabled_models:
+    - gbm
+    - kalman
+    # - bayesian
+  
+  # Gradient Boosting Model (XGBoost)
+  gbm:
+    # XGBoost hyperparameters
+    n_estimators: 100
+    max_depth: 4
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_weight: 5
+    reg_alpha: 0.1
+    reg_lambda: 1.0
+    
+    # Random seed
+    random_state: 42
+    
+    # Monotonic constraints (optional)
+    # Format: {feature_name: direction} where direction is 1 (increasing) or -1 (decreasing)
+    monotonic_constraints: {}
+    
+    # Uncertainty estimation method
+    # Options: ensemble, quantile, bootstrap
+    uncertainty_method: ensemble
+    uncertainty_n_estimators: 10  # For ensemble method
+  
+  # Kalman Filter Model (constant-acceleration state-space)
+  # NOTE: Kalman expects log(price) as input; pipeline handles conversion
+  kalman:
+    # Process noise standard deviations (diagonal of Q matrix)
+    level_noise: 0.001        # Noise std for level state
+    velocity_noise: 0.0005    # Noise std for velocity state
+    acceleration_noise: 0.0001  # Noise std for acceleration state
+    
+    # Observation noise
+    obs_noise: 0.02           # Observation noise std for log-price
+    
+    # Time step (weeks)
+    dt: 1.0
+
+  # Bayesian Ridge Regression Model
+  # NOTE: Uses features as input (same as GBM), provides Bayesian uncertainty
+  bayesian:
+    # Prior precision initialization
+    # alpha_init: Precision of weights (higher = stronger regularization)
+    # lambda_init: Precision of noise (higher = expect smaller residuals)
+    alpha_init: 1.0
+    lambda_init: 1.0
+    
+    # Model options
+    fit_intercept: true
+    n_iter: 300           # Max iterations for EM algorithm
+    tol: 0.001            # Convergence tolerance
+    
+    # Uncertainty floor to prevent numerical issues
+    sigma_floor: 0.001
+
+# =============================================================================
+# SIGNALS
+# =============================================================================
+signals:
+  # How to combine multiple model signals
+  combination_method: inverse_variance # equal_weight, inverse_variance, precision_weighted, pick_best_by_validation or stacking
+  
+  # Uncertainty adjustment for expected returns
+  # mu_adj = mu / (1 + k * sigma_model)
+  uncertainty_shrinkage_k: 1.0
+  
+  # Clip extreme predictions
+  mu_clip_std: 3.0  # Clip predictions beyond 3 std
+
+# =============================================================================
+# RISK ESTIMATION
+# =============================================================================
+risk:
+  # Covariance estimation method
+  covariance_method: ewma  # sample, ewma, shrinkage
+  
+  # EWMA parameters
+  ewma_halflife: 12  # weeks
+  
+  # Shrinkage parameters (for Ledoit-Wolf or similar)
+  shrinkage:
+    method: ledoit_wolf  # ledoit_wolf, oas, constant
+    target: constant_correlation  # identity, constant_correlation
+  
+  # Minimum history for covariance estimation
+  min_history: 52  # weeks
+
+# =============================================================================
+# CONSTRAINTS
+# =============================================================================
+constraints:
+  # Net exposure (sum of weights)
+  net_exposure: 1.0
+  
+  # Gross leverage (sum of absolute weights)
+  gross_leverage_max: 1.5
+  
+  # Position bounds
+  long_short_enabled: false
+  weight_min: 0.0   # Long-only default
+  weight_max: 0.6   # Max 60% in any asset
+  
+  # Long-short bounds (used if long_short_enabled: true)
+  weight_min_short: -0.3
+  weight_max_long: 0.6
+  
+  # Volatility target (annualized)
+  volatility_target_annual: 0.10  # 10%
+  
+  # Turnover constraint
+  turnover_max: 0.25  # 25% per week
+  
+  # Scenario-based drawdown constraint
+  scenario_floor: -0.08  # -8% max loss in stress scenario
+  
+  # Risk contribution constraint
+  risk_contribution_max: 0.45  # No asset > 45% of risk
+  risk_contribution_enabled: false  # Disabled by default (non-convex)
+  
+  # CVaR constraint (optional, requires research)
+  cvar_enabled: false
+  cvar_alpha: 0.05  # 5% tail
+  cvar_max: -0.10   # Max 10% CVaR
+
+# =============================================================================
+# OPTIMIZER
+# =============================================================================
+optimizer:
+  # Objective function parameters
+  risk_aversion: 1.0  # lambda_risk
+  transaction_cost_penalty: 0.001  # lambda_tc
+  
+  # Uncertainty adjustment (Option A: shrinkage)
+  use_uncertainty_adjustment: true
+  
+  # Robust optimization (Option B: uncertainty sets)
+  # RESEARCH NEEDED - disabled by default
+  use_robust_optimization: false
+  robust_kappa: 0.5  # Uncertainty set size
+  
+  # Solver settings
+  solver: ECOS  # ECOS, OSQP, SCS
+  solver_verbose: false
+  solver_max_iters: 10000
+  
+  # Feasibility tolerance
+  eps_abs: 1.0e-6
+  eps_rel: 1.0e-6
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress_testing:
+  # Scenario generation
+  scenarios:
+    # Equity crash: worst weeks for SPY
+    equity_crash:
+      enabled: true
+      reference_asset: SPY
+      n_worst_weeks: 10
+    
+    # Bond crash: worst weeks for TLT
+    bond_crash:
+      enabled: true
+      reference_asset: TLT
+      n_worst_weeks: 10
+    
+    # Inflation shock proxy: GLD up, TLT down periods
+    inflation_shock:
+      enabled: true
+      # Will sample weeks where GLD > 0 and TLT < -2%
+  
+  # Repair mechanism if stress test fails
+  repair:
+    enabled: true
+    method: proportional_scale  # proportional_scale, max_drawdown_limit
+    max_iterations: 10
+    scale_factor: 0.9  # Reduce exposure by 10% each iteration
+
+# =============================================================================
+# EVALUATION / BACKTEST
+# =============================================================================
+evaluation:
+  # Data splits (for legacy BacktestEngine v1)
+  train_ratio: 0.60
+  val_ratio: 0.20
+  test_ratio: 0.20
+  
+  # Minimum samples per split
+  min_train_periods: 52   # 1 year
+  min_val_periods: 26     # 6 months
+  min_test_periods: 26    # 6 months
+  
+  # Walk-forward settings
+  window_type: expanding  # expanding, rolling
+  rolling_window_weeks: 156  # 3 years if rolling
+  
+  # Rebalance schedule
+  rebalance_day: friday  # monday, friday
+  
+  # Model retraining frequency
+  retrain_frequency: 4  # Retrain every N weeks (0 = never)
+  
+  # Random seed for reproducibility
+  random_seed: 42
+  
+  # Walk-forward split configuration (for BacktestEngineV2)
+  split:
+    # Training window: int (fixed weeks) or "expanding" (all history)
+    train_window_weeks: expanding
+    # Validation window for sigma calibration (weeks before rebalance date)
+    val_window_weeks: 26
+    # Warmup period before first rebalance (minimum data weeks)
+    warmup_weeks: 52
+    # Rebalance frequency (pandas offset alias)
+    rebalance_frequency: W-FRI
+  
+  # Sigma calibration configuration
+  calibration:
+    enabled: true
+    sigma_floor: 0.001     # Minimum sigma after calibration
+    sigma_cap: 0.10        # Maximum sigma after calibration
+    method: rms_match      # rms_match or std_match
+  
+  # Agent orchestration layer configuration
+  agents:
+    enabled: true  # Enable agent orchestration
+    enabled_agents:
+      - regime
+      - constraint_advisor
+      - model_weighting
+    fail_on_error: false
+    timeout_ms: 5000
+    
+    # Regime agent settings
+    regime_spy_trend_window: 13
+    regime_vol_lookback: 26
+    regime_crisis_drawdown_threshold: -0.15
+    
+    # Constraint advisor settings
+    constraint_vol_adjustment_range: [0.8, 1.2]
+    constraint_floor_adjustment_range: [0.8, 1.2]
+
+# =============================================================================
+# LOGGING / ARTIFACTS
+# =============================================================================
+logging:
+  # Log level
+  level: INFO  # DEBUG, INFO, WARNING, ERROR
+  
+  # Log format
+  format: text  # text, json
+  
+  # Artifacts directory
+  artifacts_dir: artifacts
+  
+  # What to save
+  save_weights_history: true
+  save_returns_history: true
+  save_model_reports: true
+  save_constraint_violations: true
+  
+  # Report format
+  report_format: [json, markdown]

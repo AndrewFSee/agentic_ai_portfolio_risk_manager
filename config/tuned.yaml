@@ -1,0 +1,267 @@
+# Tuned configuration - optimized version of noregime with higher exposure
+# 
+# Philosophy: No regime-triggered rebalancing, higher exposure, faster Kalman
+# Target: Sharpe > 1.0, Return 7%+, MaxDD < 15%
+
+# =============================================================================
+# UNIVERSE
+# =============================================================================
+universe:
+  tickers:
+    - SPY
+    - QQQ
+    - GLD
+    - TLT
+    - IEF
+  reference_asset: SPY
+  include_cash: true
+
+# =============================================================================
+# DATA
+# =============================================================================
+data:
+  source: yfinance
+  start_date: "2005-01-01"
+  end_date: null
+  frequency: weekly
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES
+# =============================================================================
+features:
+  set: kalman_plus
+  return_lags: [1, 2, 4, 8, 12]
+  volatility_windows: [4, 12, 26, 52]
+  momentum_windows: [4, 12, 26]
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]
+      - [SPY, GLD]
+      - [TLT, IEF]
+  drawdown:
+    enabled: true
+    windows: [12, 26, 52]
+  macro:
+    enabled: false
+  kalman_features:
+    enabled: true
+    use_existing_filter: true
+    outputs:
+      - level
+      - velocity
+      - acceleration
+      - smoothed_return
+      - innovation
+      - uncertainty
+  wavelet_features:
+    enabled: false
+  additional_features:
+    enabled: true
+    spy_correlation_window: 12
+    term_spread_enabled: true
+
+# =============================================================================
+# MODELS - Slightly faster Kalman for trend capture
+# =============================================================================
+models:
+  enabled_models:
+    - kalman
+  kalman:
+    process_noise_velocity: 0.0015    # Slightly higher = faster response
+    process_noise_acceleration: 0.00012
+    observation_noise: 0.018          # Moderate smoothing
+    use_acceleration: true
+    uncertainty_method: filter_covariance
+    sigma_floor: 0.004
+
+# =============================================================================
+# SIGNALS - Lower shrinkage for stronger signals
+# =============================================================================
+signals:
+  combination_method: equal_weight
+  uncertainty_shrinkage_k: 1.0  # Lower = stronger signals
+  mu_clip_std: 3.0
+
+# =============================================================================
+# RISK ESTIMATION
+# =============================================================================
+risk:
+  covariance_method: ewma
+  ewma_halflife: 24  # Slightly faster
+  shrinkage:
+    method: ledoit_wolf
+    target: constant_correlation
+  min_history: 52
+
+# =============================================================================
+# CONSTRAINTS - Higher exposure allowed
+# =============================================================================
+constraints:
+  net_exposure: 1.0
+  gross_leverage_max: 1.5
+  long_short_enabled: false
+  weight_min: 0.0
+  weight_max: 0.50  # Allow more concentration
+  weight_min_short: -0.3
+  weight_max_long: 0.50
+  
+  # Higher volatility budget
+  volatility_target_annual: 0.16
+  
+  # Moderate turnover
+  turnover_max: 0.18
+  
+  scenario_floor: -0.10
+  risk_contribution_max: 0.50
+  risk_contribution_enabled: false
+  cvar_enabled: false
+
+# =============================================================================
+# OPTIMIZER
+# =============================================================================
+optimizer:
+  risk_aversion: 1.0  # Balanced
+  transaction_cost_penalty: 0.003
+  use_uncertainty_adjustment: true
+  use_robust_optimization: false
+  solver: ECOS
+  solver_verbose: false
+  solver_max_iters: 10000
+  eps_abs: 0.000001
+  eps_rel: 0.000001
+  slack_penalty_turnover: 100.0
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress_testing:
+  scenarios:
+    equity_crash:
+      enabled: true
+      reference_asset: SPY
+      n_worst_weeks: 10
+    bond_crash:
+      enabled: true
+      reference_asset: TLT
+      n_worst_weeks: 10
+    inflation_shock:
+      enabled: true
+  repair:
+    enabled: true
+    method: proportional_scale
+    max_iterations: 10
+    scale_factor: 0.9
+
+# =============================================================================
+# REGIME DETECTION - Keep for vol scaling only
+# =============================================================================
+regime:
+  enabled: true
+  hmm_n_regimes: 3
+  hmm_lookback_weeks: 156
+  hmm_min_observations: 78
+  wasserstein_short_window: 16
+  wasserstein_long_window: 64
+  wasserstein_z_threshold: 3.0
+  
+  # Moderate scaling - don't cut exposure too much
+  risk_on_vol_scale: 1.0
+  sideways_vol_scale: 0.95  # Less conservative in sideways
+  risk_off_vol_scale: 0.75  # Less aggressive cuts
+  stress_vol_scale: 0.55
+  
+  high_entropy_shrinkage: 1.2
+
+# =============================================================================
+# EXPOSURE GATING - Higher exposure
+# =============================================================================
+exposure_gating:
+  enabled: true
+  low_threshold: 0.20   # Lower threshold for higher exposure
+  high_threshold: 0.55
+  min_exposure: 0.55    # Higher minimum
+
+# =============================================================================
+# ADAPTIVE REBALANCING - NO REGIME TRIGGERS
+# =============================================================================
+adaptive_rebalance:
+  enabled: true
+  
+  max_interval_weeks: 4
+  min_interval_weeks: 1
+  
+  # DISABLE REGIME CHANGE TRIGGERS
+  regime_change_enabled: false
+  regime_entropy_threshold: 0.40
+  
+  # DISABLE structural break triggers
+  structural_break_enabled: false
+  wasserstein_z_threshold: 4.0
+  
+  # Keep trend detection
+  trend_detection_enabled: true
+  trend_short_window: 4
+  trend_long_window: 12
+  trend_reversal_threshold: 0.65  # Less sensitive
+  
+  # Keep volatility triggers
+  volatility_trigger_enabled: true
+  volatility_spike_threshold: 1.5
+  volatility_lookback: 26
+  
+  # Keep drawdown triggers  
+  drawdown_trigger_enabled: true
+  drawdown_threshold: -0.065  # 6.5% drawdown
+  drawdown_lookback: 26
+  
+  # Keep drift trigger
+  drift_trigger_enabled: true
+  drift_threshold: 0.10
+  
+  # Exposure adjustments
+  crisis_exposure_min: 0.45
+  trend_exposure_boost: 1.08  # Slight boost during trends
+  neutral_exposure: 1.0
+
+# =============================================================================
+# EVALUATION
+# =============================================================================
+evaluation:
+  train_ratio: 0.60
+  val_ratio: 0.20
+  test_ratio: 0.20
+  min_train_periods: 52
+  min_val_periods: 26
+  min_test_periods: 26
+  window_type: rolling
+  rolling_window_weeks: 156
+  rebalance_day: friday
+  retrain_frequency: 4
+  random_seed: 42
+  
+  split:
+    train_window_weeks: 156
+    val_window_weeks: 26
+    warmup_weeks: 52
+    rebalance_frequency: W-FRI
+  
+  calibration:
+    enabled: true
+    sigma_floor: 0.001
+    sigma_cap: 0.10
+    method: rms_match
+  
+  agents:
+    enabled: false
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+logging:
+  level: INFO
+  log_to_file: true
+  log_dir: logs
+  run_dir: runs

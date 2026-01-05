@@ -1,0 +1,179 @@
+# Kalman-only configuration for Portfolio Risk Agent
+# Use this to test/run the Kalman model exclusively
+
+# Inherit structure from default.yaml but override models
+
+# =============================================================================
+# UNIVERSE
+# =============================================================================
+universe:
+  tickers:
+    - SPY   # S&P 500 ETF
+    - QQQ   # Nasdaq 100 ETF
+    - GLD   # Gold ETF
+    - TLT   # Long-Term Treasury 20Y+ ETF
+    - IEF   # Intermediate Treasury 7-10Y ETF
+  
+  reference_asset: SPY
+
+# =============================================================================
+# DATA
+# =============================================================================
+data:
+  source: yfinance
+  start_date: "2015-01-01"  # Shorter period for faster testing
+  end_date: null
+  frequency: weekly
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES (still needed for compatibility, though Kalman doesn't use them)
+# =============================================================================
+features:
+  return_lags: [1, 2, 4, 8, 12]
+  volatility_windows: [4, 12, 26, 52]
+  momentum_windows: [4, 12, 26]
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]
+      - [SPY, GLD]
+      - [TLT, IEF]
+  drawdown:
+    enabled: true
+    windows: [12, 26, 52]
+  macro:
+    enabled: false
+
+# =============================================================================
+# MODELS - KALMAN + GBM ENSEMBLE
+# =============================================================================
+models:
+  enabled_models:
+    - kalman
+    - gbm  # Add GBM for richer features
+  
+  # GBM config (now active)
+  gbm:
+    n_estimators: 100
+    max_depth: 4
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_weight: 5
+    reg_alpha: 0.1
+    reg_lambda: 1.0
+    random_state: 42
+    monotonic_constraints: {}
+    uncertainty_method: ensemble
+    uncertainty_n_estimators: 10
+  
+  # Kalman Filter Model (active)
+  kalman:
+    level_noise: 0.0001      # Reduced - prices are smoother
+    velocity_noise: 0.00005  # Reduced
+    acceleration_noise: 0.00001  # Reduced
+    obs_noise: 0.01          # Reduced - less measurement noise
+    dt: 1.0
+
+# =============================================================================
+# SIGNALS
+# =============================================================================
+signals:
+  # Inverse-variance weighting for ensemble
+  combination_method: inverse_variance
+  uncertainty_shrinkage_k: 1.0
+  mu_clip_std: 3.0
+
+# =============================================================================
+# RISK ESTIMATION
+# =============================================================================
+risk:
+  covariance_method: ewma
+  ewma_halflife: 12
+  shrinkage:
+    method: ledoit_wolf
+
+# =============================================================================
+# CONSTRAINTS
+# =============================================================================
+constraints:
+  # Net exposure (sum of weights)
+  net_exposure: 1.0
+  
+  # Gross leverage (sum of absolute weights)
+  gross_leverage_max: 1.5
+  
+  # Position bounds
+  weight_min: -0.10  # Allow small shorts for better optimization
+  weight_max: 0.40
+  
+  # Volatility target (annualized) - relaxed
+  volatility_target_annual: 0.15  # Up from 0.12
+  
+  # Turnover constraint (disabled for testing)
+  turnover_limit: null
+  
+  # Correlation constraint (disabled)
+  max_correlation_to_spy: null
+
+# =============================================================================
+# OPTIMIZER
+# =============================================================================
+optimizer:
+  solver: ECOS
+  solver_verbose: false
+  risk_aversion: 1.0
+  transaction_cost_bps: 5.0
+  fallback_to_equal_weight: true
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress_testing:
+  enabled: true
+  scenarios:
+    equity_crash:
+      SPY: -0.20
+      QQQ: -0.25
+      GLD: 0.05
+      TLT: 0.08
+      IEF: 0.04
+    
+    bond_crash:
+      SPY: -0.05
+      QQQ: -0.08
+      GLD: 0.02
+      TLT: -0.15
+      IEF: -0.08
+    
+    inflation_shock:
+      SPY: -0.08
+      QQQ: -0.10
+      GLD: 0.10
+      TLT: -0.12
+      IEF: -0.06
+  
+  max_drawdown_limit: 0.25
+  var_confidence: 0.95
+  cvar_confidence: 0.95
+
+# =============================================================================
+# EVALUATION
+# =============================================================================
+evaluation:
+  train_ratio: 0.5
+  val_ratio: 0.25
+  test_ratio: 0.25
+  min_train_periods: 52
+  retrain_frequency: 12  # Retrain every 12 weeks
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+logging:
+  level: INFO
+  log_to_file: true
+  log_file: logs/kalman_backtest.log
+  artifacts_dir: artifacts/kalman
