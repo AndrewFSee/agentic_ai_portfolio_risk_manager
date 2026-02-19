@@ -117,15 +117,15 @@ models:
   
   # Gradient Boosting Model (XGBoost)
   gbm:
-    # XGBoost hyperparameters
-    n_estimators: 100
-    max_depth: 4
-    learning_rate: 0.05
-    subsample: 0.8
-    colsample_bytree: 0.8
-    min_child_weight: 5
-    reg_alpha: 0.1
-    reg_lambda: 1.0
+    # XGBoost hyperparameters — tuned for noisy weekly financial returns
+    n_estimators: 200           # More rounds (early stopping will cap actual usage)
+    max_depth: 2                # Shallow trees to prevent overfitting on noise
+    learning_rate: 0.01         # Small steps for better generalization
+    subsample: 0.7              # More stochastic to reduce variance
+    colsample_bytree: 0.7
+    min_child_weight: 20        # Large minimum leaf weight (was 5)
+    reg_alpha: 1.0              # Strong L1 regularization (was 0.1)
+    reg_lambda: 5.0             # Strong L2 regularization (was 1.0)
     
     # Random seed
     random_state: 42
@@ -137,7 +137,7 @@ models:
     # Uncertainty estimation method
     # Options: ensemble, quantile, bootstrap
     uncertainty_method: ensemble
-    uncertainty_n_estimators: 10  # For ensemble method
+    uncertainty_n_estimators: 3  # 3 seeds sufficient; was 10 (unnecessary cost)
   
   # Kalman Filter Model (constant-acceleration state-space)
   # NOTE: Kalman expects log(price) as input; pipeline handles conversion

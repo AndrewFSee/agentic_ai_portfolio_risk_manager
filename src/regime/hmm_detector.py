@@ -298,7 +298,7 @@ class HMMRegimeDetector:
         try:
             model.fit(X)
             converged = model.monitor_.converged
-        except Exception as e:
+        except (ValueError, np.linalg.LinAlgError) as e:
             logger.warning(f"HMM fitting failed: {e}")
             return model, False
         

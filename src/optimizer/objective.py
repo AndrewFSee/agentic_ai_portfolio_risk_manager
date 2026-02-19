@@ -76,15 +76,21 @@ class ObjectiveBuilder:
         else:
             mu_adj = mu
         
-        # Robust optimization (Option B - TODO)
+        # Robust optimization (Option B - ellipsoidal uncertainty set)
         if self.optimizer_config.use_robust_optimization:
-            logger.warning(
-                "Robust optimization requested but not implemented. "
-                "See TODO in objective.py. Using adjusted mu instead."
-            )
-            # TODO: Implement robust optimization
-            # This would replace mu_adj @ w with:
-            # worst_case_return = mu_adj @ w - kappa * uncertainty_norm
+            # Worst-case return for ellipsoidal uncertainty:
+            #   max_w min_{μ ∈ U} μ'w = μ̂'w - κ * ||Ω^{1/2} w||_2
+            # where Ω = diag(σ_model²) and κ controls conservatism
+            kappa = getattr(self.optimizer_config, "robust_kappa", 0.5)
+            
+            # Build Ω^{1/2} from model uncertainty (diagonal)
+            sigma_safe = np.maximum(sigma_model, 1e-6)
+            Omega_sqrt = np.diag(sigma_safe)
+            
+            # Robust penalty: penalises exposure to uncertain assets
+            robust_penalty = kappa * cp.norm2(Omega_sqrt @ w)
+        else:
+            robust_penalty = 0
         
         # Expected return term
         expected_return = mu_adj @ w
@@ -113,7 +119,7 @@ class ObjectiveBuilder:
                 slack_penalty = slack_penalty + lambda_slack * s_turn
         
         # Full objective (to maximize)
-        objective = expected_return - risk_penalty - tc_penalty - slack_penalty
+        objective = expected_return - risk_penalty - tc_penalty - slack_penalty - robust_penalty
         
         return objective
     
@@ -223,41 +229,19 @@ class ObjectiveBuilder:
 
 
 # =============================================================================
-# TODO: Research needed for robust optimization
+# ROBUST OPTIMIZATION — IMPLEMENTED
 # =============================================================================
 #
-# ROBUST OPTIMIZATION (Option B)
-# ==============================
-#
-# Instead of using a fixed μ, optimize for worst-case μ in an uncertainty set.
-#
-# Ellipsoidal Uncertainty Set:
+# Ellipsoidal Uncertainty Set (Goldfarb & Iyengar, 2003):
 #   U = { μ : (μ - μ̂)'Ω⁻¹(μ - μ̂) <= κ² }
-#   where μ̂ is the estimated mean and Ω is the uncertainty covariance
 #
-# The robust counterpart becomes:
-#   max_w min_{μ ∈ U} μ'w - λ * w'Σw
-#
-# For ellipsoidal sets, this simplifies to:
+# The robust objective becomes:
 #   max_w  μ̂'w - κ * ||Ω^{1/2} w||_2 - λ * w'Σw
 #
-# This is convex and can be formulated in CVXPY.
-#
-# Implementation Steps:
-# 1. Define Ω from σ_model (diagonal or full covariance)
-# 2. Add term: -κ * cp.norm2(Omega_sqrt @ w)
-# 3. κ controls conservatism (higher = more conservative)
-#
-# Research Questions:
-# 1. How to set κ? Cross-validation? Confidence level?
-# 2. Should Ω be diagonal (independent uncertainties) or full?
-# 3. How does this interact with the volatility constraint?
-#
-# References:
-# - Goldfarb & Iyengar (2003), "Robust Portfolio Selection"
-# - Ben-Tal & Nemirovski (2001), "Robust Optimization"
-# - CVXPY docs on robust optimization patterns
-#
-# See: docs/gpt_researcher.md for research protocol
+# Implementation:
+#   - Ω = diag(σ_model²) — diagonal uncertainty from model predictions
+#   - κ (robust_kappa in config) controls conservatism (default 0.5)
+#   - When use_robust_optimization=True AND use_uncertainty_adjustment=True,
+#     BOTH shrinkage and robust penalty apply (belt-and-suspenders).
 #
 # =============================================================================

@@ -5,10 +5,13 @@ Supports:
 - OpenAI (GPT-4o-mini) - default, cheapest option
 - Anthropic (Claude 3 Haiku) - alternative cheap option
 - Tool/function calling for MCP integration
+- Automatic retry with exponential backoff
+- Request timeouts
 """
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
@@ -40,6 +43,9 @@ class LLMConfig:
     temperature: float = 0.3  # Lower for more deterministic responses
     max_tokens: int = 2000
     api_key_env: str | None = None  # Auto-detects based on provider
+    timeout: float = 30.0  # Request timeout in seconds
+    max_retries: int = 3  # Maximum retry attempts
+    retry_base_delay: float = 1.0  # Base delay for exponential backoff (seconds)
     
     def __post_init__(self) -> None:
         # Set default cheap models
@@ -137,14 +143,22 @@ class LLMClient:
         if self.config.provider == LLMProvider.OPENAI:
             try:
                 from openai import OpenAI
-                self._client = OpenAI(api_key=self._api_key)
+                self._client = OpenAI(
+                    api_key=self._api_key,
+                    timeout=self.config.timeout,
+                    max_retries=0,  # We handle retries ourselves
+                )
                 logger.info(f"Initialized OpenAI client with model {self.config.model}")
             except ImportError:
                 raise ImportError("openai package not installed. Run: pip install openai")
         elif self.config.provider == LLMProvider.ANTHROPIC:
             try:
                 from anthropic import Anthropic
-                self._client = Anthropic(api_key=self._api_key)
+                self._client = Anthropic(
+                    api_key=self._api_key,
+                    timeout=self.config.timeout,
+                    max_retries=0,  # We handle retries ourselves
+                )
                 logger.info(f"Initialized Anthropic client with model {self.config.model}")
             except ImportError:
                 raise ImportError("anthropic package not installed. Run: pip install anthropic")
@@ -165,31 +179,65 @@ class LLMClient:
         tools: list[ToolDefinition] | None = None,
         auto_execute_tools: bool = True,
         max_tool_rounds: int = 5,
+        response_format: dict[str, str] | None = None,
     ) -> LLMResponse:
         """
-        Send a chat request to the LLM.
+        Send a chat request to the LLM with automatic retry.
+        
+        Retries on transient errors (rate limits, timeouts, server errors)
+        with exponential backoff.
         
         Args:
             messages: Conversation history.
             tools: Tools available for this request (uses registered if None).
             auto_execute_tools: Whether to automatically execute tool calls.
             max_tool_rounds: Maximum rounds of tool calls.
+            response_format: Optional format spec, e.g. {"type": "json_object"}.
             
         Returns:
             LLMResponse with content and any tool calls.
+            
+        Raises:
+            Exception: After all retries exhausted.
         """
         available_tools = tools or list(self._tools.values())
         
-        if self.config.provider == LLMProvider.OPENAI:
-            return self._chat_openai(
-                messages, available_tools, auto_execute_tools, max_tool_rounds
-            )
-        elif self.config.provider == LLMProvider.ANTHROPIC:
-            return self._chat_anthropic(
-                messages, available_tools, auto_execute_tools, max_tool_rounds
-            )
-        else:
-            raise ValueError(f"Unsupported provider: {self.config.provider}")
+        last_error: Exception | None = None
+        for attempt in range(self.config.max_retries + 1):
+            try:
+                if self.config.provider == LLMProvider.OPENAI:
+                    return self._chat_openai(
+                        messages, available_tools, auto_execute_tools, max_tool_rounds,
+                        response_format=response_format,
+                    )
+                elif self.config.provider == LLMProvider.ANTHROPIC:
+                    return self._chat_anthropic(
+                        messages, available_tools, auto_execute_tools, max_tool_rounds,
+                    )
+                else:
+                    raise ValueError(f"Unsupported provider: {self.config.provider}")
+            except Exception as e:
+                last_error = e
+                error_str = str(e).lower()
+                # Retry on transient errors
+                is_retryable = any(kw in error_str for kw in [
+                    "rate_limit", "rate limit", "timeout", "timed out",
+                    "429", "500", "502", "503", "529",
+                    "overloaded", "capacity", "connection",
+                ])
+                
+                if not is_retryable or attempt >= self.config.max_retries:
+                    logger.error(f"LLM request failed (attempt {attempt + 1}): {e}")
+                    raise
+                
+                delay = self.config.retry_base_delay * (2 ** attempt)
+                logger.warning(
+                    f"LLM request failed (attempt {attempt + 1}/{self.config.max_retries + 1}): {e}. "
+                    f"Retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+        
+        raise last_error  # Should never reach here, but satisfies type checker
     
     def _chat_openai(
         self,
@@ -197,6 +245,7 @@ class LLMClient:
         tools: list[ToolDefinition],
         auto_execute_tools: bool,
         max_tool_rounds: int,
+        response_format: dict[str, str] | None = None,
     ) -> LLMResponse:
         """Chat using OpenAI API."""
         # Convert messages to OpenAI format
@@ -241,6 +290,9 @@ class LLMClient:
         
         if tools:
             request_kwargs["tools"] = [t.to_openai_format() for t in tools]
+        
+        if response_format:
+            request_kwargs["response_format"] = response_format
         
         # Make request
         response = self._client.chat.completions.create(**request_kwargs)

@@ -133,14 +133,11 @@ class CovarianceEstimator:
     
     def _shrinkage_covariance(self, returns: pd.DataFrame) -> np.ndarray:
         """
-        Compute shrinkage covariance estimator.
+        Compute shrinkage covariance estimator using Ledoit-Wolf.
         
-        RESEARCH STATUS: STUB
-        =====================
-        Currently uses a simple shrinkage to identity.
-        Full Ledoit-Wolf or OAS implementation requires research.
-        
-        See docs/gpt_researcher.md for research questions.
+        Uses sklearn's Ledoit-Wolf estimator which automatically computes
+        the optimal shrinkage intensity toward a structured target.
+        Falls back to simple shrinkage if sklearn is unavailable.
         
         Args:
             returns: Returns DataFrame.
@@ -148,31 +145,32 @@ class CovarianceEstimator:
         Returns:
             Shrinkage covariance matrix.
         """
-        logger.warning(
-            "Using simple shrinkage stub. "
-            "Full Ledoit-Wolf implementation pending research."
-        )
+        try:
+            from sklearn.covariance import LedoitWolf
+            
+            lw = LedoitWolf()
+            lw.fit(returns.values)
+            
+            logger.debug(
+                f"Ledoit-Wolf shrinkage: intensity={lw.shrinkage_:.4f}"
+            )
+            return lw.covariance_
+            
+        except ImportError:
+            logger.warning(
+                "sklearn not available for Ledoit-Wolf; using simple shrinkage fallback."
+            )
+        except Exception as e:
+            logger.warning(f"Ledoit-Wolf failed ({e}); using simple shrinkage fallback.")
         
-        # Sample covariance
+        # Fallback: simple shrinkage to scaled identity
         sample_cov = self._sample_covariance(returns)
         n = sample_cov.shape[0]
-        
-        # Simple shrinkage to identity
-        # TODO: Implement proper Ledoit-Wolf shrinkage
-        # Reference: sklearn.covariance.LedoitWolf
-        
-        # Shrinkage intensity (simple heuristic)
         n_obs = len(returns)
         shrinkage_intensity = min(1.0, max(0.0, (n / n_obs) * 0.5))
-        
-        # Target: scaled identity matrix
         avg_var = np.trace(sample_cov) / n
         target = np.eye(n) * avg_var
-        
-        # Shrunk estimate
-        shrunk_cov = (1 - shrinkage_intensity) * sample_cov + shrinkage_intensity * target
-        
-        return shrunk_cov
+        return (1 - shrinkage_intensity) * sample_cov + shrinkage_intensity * target
     
     def _ensure_psd(self, cov: np.ndarray, min_eigenvalue: float = 1e-8) -> np.ndarray:
         """

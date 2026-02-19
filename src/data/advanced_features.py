@@ -37,9 +37,9 @@ from src.config import (
 try:
     import pywt
     HAS_PYWAVELETS = True
-except ImportError:
+except (ImportError, ValueError):
     HAS_PYWAVELETS = False
-    logger.debug("PyWavelets not installed. Wavelet features unavailable.")
+    logger.debug("PyWavelets not available. Wavelet features unavailable.")
 
 
 @dataclass

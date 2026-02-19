@@ -13,6 +13,7 @@ from loguru import logger
 from src.agents.base import AgentContext, ConstraintOverride
 from src.llm_agents.base import LLMAgent, LLMAgentResult
 from src.llm_agents.client import LLMConfig, LLMClient, ToolDefinition
+from src.rag.context_builder import RAGContextBuilder
 
 
 class RiskAnalysisAgent(LLMAgent):
@@ -32,8 +33,10 @@ class RiskAnalysisAgent(LLMAgent):
         self,
         llm_config: LLMConfig | None = None,
         llm_client: LLMClient | None = None,
+        rag_builder: RAGContextBuilder | None = None,
+        circuit_breaker: Any | None = None,
     ) -> None:
-        super().__init__(llm_config, llm_client)
+        super().__init__(llm_config, llm_client, rag_builder=rag_builder, circuit_breaker=circuit_breaker)
     
     @property
     def name(self) -> str:
@@ -46,6 +49,7 @@ class RiskAnalysisAgent(LLMAgent):
     @property
     def system_prompt(self) -> str:
         return """You are a Risk Management AI agent specializing in portfolio risk analysis.
+You MUST respond with a JSON object (no markdown, no extra text).
 
 Your role is to:
 1. Analyze current portfolio risk exposure
@@ -53,37 +57,26 @@ Your role is to:
 3. Identify concentration, correlation, and tail risks
 4. Suggest constraint adjustments when appropriate
 
-Risk factors to consider:
-- Position concentration (max weight limits)
-- Sector/asset class correlation
-- Drawdown potential and current drawdown
-- Volatility relative to target
-- Stress test performance
+Respond with this JSON schema:
+{
+  "risk_level": "low" | "moderate" | "elevated" | "high",
+  "risk_score": <integer 1-10>,
+  "summary": "<2-3 sentence risk assessment>",
+  "position_analysis": "<concentration/sizing assessment>",
+  "stress_implications": "<what stress tests reveal>",
+  "constraint_overrides": [
+    {
+      "constraint_name": "<parameter name>",
+      "current_value": <number>,
+      "suggested_value": <number>,
+      "reason": "<rationale>"
+    }
+  ]
+}
 
-When suggesting constraint changes, be specific:
-- Name the constraint parameter
-- Provide current and suggested values
-- Explain the rationale
-- Indicate confidence level
-
-Format your response as:
-
-## Risk Assessment Summary
-[Overall risk level: Low/Moderate/Elevated/High]
-[Key risk factors]
-
-## Position Analysis
-[Concentration and sizing risks]
-
-## Stress Test Implications
-[What stress tests reveal]
-
-## Constraint Recommendations
-[Specific constraint changes if needed]
-Format: CONSTRAINT: {name} | CURRENT: {value} | SUGGESTED: {value} | REASON: {reason}
-
-## Risk Score
-[Numeric risk score 1-10 with explanation]"""
+Valid constraint_name values: gross_leverage_max, vol_target, scenario_floor, 
+max_turnover, weight_max, weight_min, risk_contribution_max, cvar_max,
+group_equity_max, group_bond_max, group_commodity_max."""
     
     def _build_task_prompt(
         self,
@@ -178,12 +171,74 @@ CONSTRAINT: {{name}} | CURRENT: {{value}} | SUGGESTED: {{value}} | REASON: {{rea
 
         return prompt
     
+    @property
+    def json_mode(self) -> bool:
+        return True
+    
     def _parse_response(
         self,
         content: str,
         context: AgentContext,
     ) -> tuple[dict[str, Any], str, float]:
-        """Parse the risk analysis response."""
+        """Parse the structured JSON risk analysis response."""
+        import re
+        
+        # Try JSON parsing first (structured output mode)
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            logger.warning("Risk agent response was not valid JSON, falling back to regex parsing")
+            return self._parse_response_legacy(content, context)
+        
+        risk_level = data.get("risk_level", "moderate").lower()
+        risk_score = int(data.get("risk_score", 5))
+        
+        # Build ConstraintOverride objects from JSON
+        constraint_overrides = []
+        for ov in data.get("constraint_overrides", []):
+            try:
+                current_val = float(ov["current_value"])
+                suggested_val = float(ov["suggested_value"])
+                constraint_overrides.append(ConstraintOverride(
+                    constraint_name=ov["constraint_name"].strip(),
+                    current_value=current_val,
+                    suggested_value=suggested_val,
+                    reason=ov.get("reason", "").strip(),
+                    confidence=0.7,
+                    is_tightening=suggested_val < current_val,
+                ))
+            except (ValueError, KeyError) as e:
+                logger.debug(f"Skipping malformed constraint override: {e}")
+                continue
+        
+        outputs = {
+            "analysis": data.get("summary", content),
+            "risk_level": risk_level,
+            "risk_score": risk_score,
+            "position_analysis": data.get("position_analysis", ""),
+            "stress_implications": data.get("stress_implications", ""),
+            "constraint_overrides": [c.to_dict() for c in constraint_overrides],
+        }
+        
+        # Generate rationale
+        rationale = f"Risk level: {risk_level} (score: {risk_score}/10). "
+        if constraint_overrides:
+            rationale += f"Suggested {len(constraint_overrides)} constraint changes. "
+        
+        # Confidence based on risk level
+        confidence_map = {"low": 0.9, "moderate": 0.8, "elevated": 0.75, "high": 0.7}
+        confidence = confidence_map.get(risk_level, 0.8)
+        
+        return outputs, rationale, confidence
+    
+    def _parse_response_legacy(
+        self,
+        content: str,
+        context: AgentContext,
+    ) -> tuple[dict[str, Any], str, float]:
+        """Legacy regex-based parser as fallback."""
+        import re
+        
         # Extract risk level
         risk_level = "moderate"
         for level in ["low", "moderate", "elevated", "high"]:
@@ -192,8 +247,7 @@ CONSTRAINT: {{name}} | CURRENT: {{value}} | SUGGESTED: {{value}} | REASON: {{rea
                 break
         
         # Extract risk score
-        risk_score = 5  # Default
-        import re
+        risk_score = 5
         score_match = re.search(r'risk score[:\s]+(\d+)', content.lower())
         if score_match:
             risk_score = int(score_match.group(1))
@@ -225,12 +279,10 @@ CONSTRAINT: {{name}} | CURRENT: {{value}} | SUGGESTED: {{value}} | REASON: {{rea
             "constraint_overrides": [c.to_dict() for c in constraint_overrides],
         }
         
-        # Generate rationale
         rationale = f"Risk level: {risk_level} (score: {risk_score}/10). "
         if constraint_overrides:
             rationale += f"Suggested {len(constraint_overrides)} constraint changes. "
         
-        # Confidence based on risk level
         confidence_map = {"low": 0.9, "moderate": 0.8, "elevated": 0.75, "high": 0.7}
         confidence = confidence_map.get(risk_level, 0.8)
         

@@ -14,6 +14,7 @@ from datetime import datetime, date, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from loguru import logger
@@ -25,6 +26,7 @@ from src.paper_trading.benchmarks import (
 )
 from src.paper_trading.strategies import (
     TradingStrategy,
+    BacktestEngineStrategy,
     ModelOnlyStrategy,
     LLMEnhancedStrategy,
     StrategyDecision,
@@ -91,6 +93,7 @@ class PaperTradingEngine:
         state_dir: Path | None = None,
         llm_provider: str = "openai",
         rebalance_threshold: float = 0.02,  # Only trade if weight diff > 2%
+        enable_llm: bool = False,  # LLM portfolio is optional
     ):
         """
         Initialize paper trading engine.
@@ -102,6 +105,7 @@ class PaperTradingEngine:
             state_dir: Directory for persisting state.
             llm_provider: LLM provider for enhanced strategy.
             rebalance_threshold: Min weight change to trigger trade.
+            enable_llm: Whether to run the LLM-enhanced portfolio.
         """
         self.tickers = tickers
         self.initial_capital = initial_capital
@@ -109,6 +113,7 @@ class PaperTradingEngine:
         self.state_dir = state_dir or self.DEFAULT_STATE_DIR
         self.llm_provider = llm_provider
         self.rebalance_threshold = rebalance_threshold
+        self.enable_llm = enable_llm
         
         # Create state directory
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -163,8 +168,14 @@ class PaperTradingEngine:
             if bench_path.exists():
                 try:
                     portfolio = Portfolio.load(bench_path)
-                    # Recreate benchmark with loaded portfolio
-                    # (simplified - just track the portfolio)
+                    # Reconstruct a BenchmarkPortfolio wrapper with the loaded portfolio
+                    from src.paper_trading.benchmarks import create_benchmarks
+                    temp_benchmarks = create_benchmarks(self.tickers, self.initial_capital)
+                    if name in temp_benchmarks:
+                        benchmark = temp_benchmarks[name]
+                        benchmark.portfolio = portfolio
+                        benchmark._initialized = True
+                        self.benchmarks[name] = benchmark
                     logger.info(f"Loaded benchmark {name}: ${portfolio.total_value:,.2f}")
                 except Exception as e:
                     logger.warning(f"Failed to load benchmark {name}: {e}")
@@ -200,23 +211,26 @@ class PaperTradingEngine:
             )
             logger.info(f"Created model portfolio with ${self.initial_capital:,.2f}")
         
-        if not self.llm_portfolio:
+        if self.enable_llm and not self.llm_portfolio:
             self.llm_portfolio = Portfolio(
                 name="llm_enhanced",
                 initial_capital=self.initial_capital,
             )
             logger.info(f"Created LLM portfolio with ${self.initial_capital:,.2f}")
         
-        # Create strategies
-        self.model_strategy = ModelOnlyStrategy(self.tickers, self.config_path)
-        self.llm_strategy = LLMEnhancedStrategy(
-            self.tickers,
-            self.config_path,
-            llm_provider=self.llm_provider,
-        )
+        # Create strategies — use BacktestEngineStrategy (full pipeline)
+        self.model_strategy = BacktestEngineStrategy(self.tickers, self.config_path)
         
-        # Create benchmarks
-        self.benchmarks = create_benchmarks(self.tickers, self.initial_capital)
+        if self.enable_llm:
+            self.llm_strategy = LLMEnhancedStrategy(
+                self.tickers,
+                self.config_path,
+                llm_provider=self.llm_provider,
+            )
+        
+        # Create benchmarks only if not already loaded from disk
+        if not self.benchmarks:
+            self.benchmarks = create_benchmarks(self.tickers, self.initial_capital)
         
         logger.info("Paper trading engine initialized")
     
@@ -229,7 +243,11 @@ class PaperTradingEngine:
                 stock = yf.Ticker(ticker)
                 hist = stock.history(period="1d")
                 if not hist.empty:
-                    prices[ticker] = float(hist["Close"].iloc[-1])
+                    price = float(hist["Close"].iloc[-1])
+                    if np.isfinite(price) and price > 0:
+                        prices[ticker] = price
+                    else:
+                        logger.warning(f"Invalid price for {ticker}: {price}")
             except Exception as e:
                 logger.warning(f"Failed to fetch price for {ticker}: {e}")
         
@@ -254,7 +272,7 @@ class PaperTradingEngine:
         if not prices_list:
             return pd.DataFrame()
         
-        prices_df = pd.concat(prices_list, axis=1)
+        prices_df = pd.concat(prices_list, axis=1).dropna()
         logger.info(f"Fetched {len(prices_df)} days of history for {len(prices_list)} tickers")
         return prices_df
     
@@ -299,7 +317,7 @@ class PaperTradingEngine:
         logger.info("=" * 60)
         
         # Initialize if needed
-        if not self.model_portfolio:
+        if not self.model_portfolio or not self.model_strategy:
             self.initialize()
         
         # Check market status
@@ -336,11 +354,12 @@ class PaperTradingEngine:
         
         # Update prices for all portfolios
         self.model_portfolio.update_prices(prices)
-        self.llm_portfolio.update_prices(prices)
+        if self.llm_portfolio:
+            self.llm_portfolio.update_prices(prices)
         
-        # === Model-Only Strategy ===
+        # === Model Strategy (BacktestEngineV2 pipeline) ===
         logger.info("-" * 40)
-        logger.info("Running Model-Only Strategy...")
+        logger.info("Running BacktestEngine Strategy...")
         
         model_decision = self.model_strategy.generate_weights(
             historical_prices,
@@ -362,29 +381,32 @@ class PaperTradingEngine:
         self.model_portfolio.take_snapshot()
         session.model_value = self.model_portfolio.total_value
         
-        # === LLM-Enhanced Strategy ===
-        logger.info("-" * 40)
-        logger.info("Running LLM-Enhanced Strategy...")
-        
-        llm_decision = self.llm_strategy.generate_weights(
-            historical_prices,
-            self.llm_portfolio.weights,
-        )
-        session.llm_decision = llm_decision
-        
-        if self.should_rebalance(self.llm_portfolio.weights, llm_decision.target_weights):
-            trades = self.llm_portfolio.rebalance_to_weights(
-                llm_decision.target_weights,
-                prices,
-                reason=llm_decision.reasoning,
+        # === LLM-Enhanced Strategy (optional) ===
+        if self.enable_llm and self.llm_portfolio and self.llm_strategy:
+            logger.info("-" * 40)
+            logger.info("Running LLM-Enhanced Strategy...")
+            
+            llm_decision = self.llm_strategy.generate_weights(
+                historical_prices,
+                self.llm_portfolio.weights,
             )
-            session.llm_trades = len(trades)
-            logger.info(f"LLM portfolio: {len(trades)} trades executed")
+            session.llm_decision = llm_decision
+            
+            if self.should_rebalance(self.llm_portfolio.weights, llm_decision.target_weights):
+                trades = self.llm_portfolio.rebalance_to_weights(
+                    llm_decision.target_weights,
+                    prices,
+                    reason=llm_decision.reasoning,
+                )
+                session.llm_trades = len(trades)
+                logger.info(f"LLM portfolio: {len(trades)} trades executed")
+            else:
+                logger.info("LLM portfolio: No rebalance needed")
+            
+            self.llm_portfolio.take_snapshot()
+            session.llm_value = self.llm_portfolio.total_value
         else:
-            logger.info("LLM portfolio: No rebalance needed")
-        
-        self.llm_portfolio.take_snapshot()
-        session.llm_value = self.llm_portfolio.total_value
+            logger.info("LLM-Enhanced Strategy: skipped (disabled)")
         
         # === Update Benchmarks ===
         logger.info("-" * 40)
@@ -410,6 +432,15 @@ class PaperTradingEngine:
         # Print summary
         self._print_session_summary(session)
         
+        # Run performance tracker & degradation alerts
+        try:
+            from src.paper_trading.tracker import PerformanceTracker
+            tracker = PerformanceTracker(state_dir=self.state_dir)
+            report = tracker.run()
+            logger.info("\n" + report)
+        except Exception as e:
+            logger.warning(f"Tracker failed (non-fatal): {e}")
+        
         return session
     
     def _print_session_summary(self, session: TradingSession) -> None:
@@ -423,8 +454,9 @@ class PaperTradingEngine:
         
         logger.info("")
         logger.info("Portfolio Values:")
-        logger.info(f"  Model-Only:    ${session.model_value:>12,.2f} ({self.model_portfolio.total_return:+.2%})")
-        logger.info(f"  LLM-Enhanced:  ${session.llm_value:>12,.2f} ({self.llm_portfolio.total_return:+.2%})")
+        logger.info(f"  Model (V2):    ${session.model_value:>12,.2f} ({self.model_portfolio.total_return:+.2%})")
+        if self.llm_portfolio and session.llm_value > 0:
+            logger.info(f"  LLM-Enhanced:  ${session.llm_value:>12,.2f} ({self.llm_portfolio.total_return:+.2%})")
         
         logger.info("")
         logger.info("Benchmarks:")
@@ -434,8 +466,13 @@ class PaperTradingEngine:
         
         logger.info("")
         logger.info("Trades This Session:")
-        logger.info(f"  Model-Only:   {session.model_trades}")
-        logger.info(f"  LLM-Enhanced: {session.llm_trades}")
+        logger.info(f"  Model (V2):   {session.model_trades}")
+        if self.enable_llm:
+            logger.info(f"  LLM-Enhanced: {session.llm_trades}")
+        
+        if session.model_decision:
+            logger.info("")
+            logger.info(f"Model Reasoning: {session.model_decision.reasoning}")
         
         if session.llm_decision and session.llm_decision.risk_assessment:
             logger.info("")
@@ -448,7 +485,7 @@ class PaperTradingEngine:
         # Model portfolio
         if self.model_portfolio and self.model_portfolio.snapshots:
             data.append({
-                "portfolio": "Model-Only",
+                "portfolio": "Model (V2)",
                 "initial_value": self.initial_capital,
                 "current_value": self.model_portfolio.total_value,
                 "total_return": self.model_portfolio.total_return,
@@ -456,7 +493,7 @@ class PaperTradingEngine:
                 "num_days": len(self.model_portfolio.snapshots),
             })
         
-        # LLM portfolio
+        # LLM portfolio (optional)
         if self.llm_portfolio and self.llm_portfolio.snapshots:
             data.append({
                 "portfolio": "LLM-Enhanced",
@@ -501,6 +538,7 @@ def create_paper_trading_engine(
     config_path: str = "config/tuned.yaml",
     initial_capital: float = 100000.0,
     llm_provider: str = "openai",
+    enable_llm: bool = False,
 ) -> PaperTradingEngine:
     """
     Factory function to create paper trading engine.
@@ -509,6 +547,7 @@ def create_paper_trading_engine(
         config_path: Path to strategy config.
         initial_capital: Starting capital.
         llm_provider: LLM provider for enhanced strategy.
+        enable_llm: Whether to run LLM-enhanced portfolio.
         
     Returns:
         Configured PaperTradingEngine.
@@ -523,4 +562,5 @@ def create_paper_trading_engine(
         initial_capital=initial_capital,
         config_path=config_path,
         llm_provider=llm_provider,
+        enable_llm=enable_llm,
     )

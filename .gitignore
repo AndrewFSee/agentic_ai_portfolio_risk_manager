@@ -108,6 +108,9 @@ secrets.yaml
 # Paper trading state (user-specific simulation data)
 data/paper_trading/
 
+# RAG knowledge base (generated at runtime)
+data/rag/
+
 # Run outputs (user-specific backtest results)
 runs/
 outputs/

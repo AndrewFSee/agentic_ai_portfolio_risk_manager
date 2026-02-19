@@ -327,6 +327,46 @@ class RiskParitySimpleBenchmark(BenchmarkStrategy):
         return {t: inv_vols[t] / total_inv_vol for t in self.tickers}
 
 
+class SPYBuyHoldBenchmark(BenchmarkStrategy):
+    """
+    SPY buy-and-hold benchmark.
+    
+    100% allocation to SPY (or the equity reference asset).
+    The canonical "can you beat the market?" benchmark.
+    """
+    
+    name = "spy_buy_hold"
+    
+    def __init__(
+        self,
+        tickers: list[str],
+        equity_ticker: str = "SPY",
+    ) -> None:
+        """
+        Initialize SPY buy-and-hold benchmark.
+        
+        Args:
+            tickers: Universe of tickers.
+            equity_ticker: Equity reference ticker (default: SPY).
+        """
+        super().__init__(tickers)
+        self.equity_ticker = equity_ticker
+        if equity_ticker not in tickers:
+            logger.warning(f"SPY buy-hold: {equity_ticker} not in universe, using first ticker")
+            self.equity_ticker = tickers[0]
+    
+    def compute_weights(
+        self,
+        date: pd.Timestamp,
+        prices: pd.DataFrame,
+        returns: pd.DataFrame,
+    ) -> dict[str, float]:
+        """100% equity allocation."""
+        weights = {t: 0.0 for t in self.tickers}
+        weights[self.equity_ticker] = 1.0
+        return weights
+
+
 def create_benchmark(
     name: str,
     tickers: list[str],
@@ -347,6 +387,7 @@ def create_benchmark(
         "equal_weight": EqualWeightBenchmark,
         "60_40_proxy": SixtyFortyBenchmark,
         "risk_parity_simple": RiskParitySimpleBenchmark,
+        "spy_buy_hold": SPYBuyHoldBenchmark,
     }
     
     if name not in strategies:
@@ -375,7 +416,7 @@ def run_all_benchmarks(
     Returns:
         Dictionary mapping benchmark name to BenchmarkResult.
     """
-    benchmark_names = ["equal_weight", "60_40_proxy", "risk_parity_simple"]
+    benchmark_names = ["equal_weight", "60_40_proxy", "risk_parity_simple", "spy_buy_hold"]
     results = {}
     
     for name in benchmark_names:

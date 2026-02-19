@@ -10,11 +10,17 @@ universe:
   tickers:
     - SPY
     - QQQ
-    - GLD
-    - TLT
-    - IEF
+    - VEA      # Developed International (EAFE)
+    - EEM      # Emerging Markets
+    - IWM      # US Small-Cap (Russell 2000)
+    - GLD      # Gold
+    - DBC      # Broad Commodities
+    - TLT      # Long-Term Treasuries
+    - IEF      # Intermediate Treasuries
+    - TIP      # TIPS (Inflation-Protected)
   reference_asset: SPY
   include_cash: true
+  cash_yield_ticker: "^IRX"   # 13-week T-Bill rate from CBOE
 
 # =============================================================================
 # DATA
@@ -38,14 +44,24 @@ features:
   cross_asset:
     enabled: true
     pairs:
-      - [SPY, TLT]
-      - [SPY, GLD]
-      - [TLT, IEF]
+      - [SPY, TLT]    # equity vs. duration
+      - [SPY, GLD]    # equity vs. gold
+      - [TLT, IEF]    # long vs. intermediate bonds
+      - [SPY, EEM]    # US vs. emerging
+      - [SPY, IWM]    # large-cap vs. small-cap
+      - [GLD, DBC]    # gold vs. broad commodities
+      - [TLT, TIP]    # nominal vs. real rates
+      - [VEA, EEM]    # developed vs. emerging
   drawdown:
     enabled: true
     windows: [12, 26, 52]
   macro:
-    enabled: false
+    enabled: true
+    vix_proxy_enabled: true
+    yield_curve_slope_enabled: true
+    yield_curve_window: 26
+    vix_short_window: 4
+    vix_long_window: 52
   kalman_features:
     enabled: true
     use_existing_filter: true
@@ -64,26 +80,55 @@ features:
     term_spread_enabled: true
 
 # =============================================================================
-# MODELS - Slightly faster Kalman for trend capture
+# MODELS - Kalman + GBM ensemble (precision-weighted)
 # =============================================================================
 models:
   enabled_models:
     - kalman
+    - gbm
   kalman:
-    process_noise_velocity: 0.0015    # Slightly higher = faster response
-    process_noise_acceleration: 0.00012
-    observation_noise: 0.018          # Moderate smoothing
+    velocity_noise: 0.0015              # Slightly higher = faster response
+    acceleration_noise: 0.00012
+    obs_noise: 0.018                    # Moderate smoothing
     use_acceleration: true
     uncertainty_method: filter_covariance
     sigma_floor: 0.004
+  bayesian:
+    alpha_init: 1.0
+    lambda_init: 1.0
+    fit_intercept: true
+    n_iter: 300
+    tol: 0.001
+    sigma_floor: 0.001
+  gbm:
+    n_estimators: 200
+    max_depth: 2
+    learning_rate: 0.01
+    subsample: 0.7
+    colsample_bytree: 0.7
+    min_child_weight: 20
+    reg_alpha: 1.0
+    reg_lambda: 5.0
+    random_state: 42
+    monotonic_constraints: {}
+    uncertainty_method: ensemble
+    uncertainty_n_estimators: 10
+    sample_weight_decay: 0.01
 
 # =============================================================================
 # SIGNALS - Lower shrinkage for stronger signals
 # =============================================================================
 signals:
-  combination_method: equal_weight
+  combination_method: precision_weighted
   uncertainty_shrinkage_k: 1.0  # Lower = stronger signals
   mu_clip_std: 3.0
+  cross_sectional_zscore: true
+  zscore_preserve_scale: true
+  signal_decay_enabled: true
+  signal_decay_halflife_weeks: 8.0
+  asset_screen_enabled: true
+  asset_screen_method: below_median    # drop assets with mu below cross-sectional median
+  asset_screen_min_assets: 4           # always keep at least 4 non-cash assets
 
 # =============================================================================
 # RISK ESTIMATION
@@ -104,9 +149,9 @@ constraints:
   gross_leverage_max: 1.5
   long_short_enabled: false
   weight_min: 0.0
-  weight_max: 0.50  # Allow more concentration
+  weight_max: 0.35  # Cap per-asset concentration (10-asset universe)
   weight_min_short: -0.3
-  weight_max_long: 0.50
+  weight_max_long: 0.35
   
   # Higher volatility budget
   volatility_target_annual: 0.16
@@ -117,7 +162,18 @@ constraints:
   scenario_floor: -0.10
   risk_contribution_max: 0.50
   risk_contribution_enabled: false
-  cvar_enabled: false
+  cvar_enabled: true
+  cvar_alpha: 0.05
+  cvar_max: -0.05
+  
+  # Asset-class group limits
+  group_constraints_enabled: true
+  group_equity_tickers: [SPY, QQQ, VEA, EEM, IWM]
+  group_equity_max: 0.60
+  group_bond_tickers: [TLT, IEF, TIP]
+  group_bond_max: 0.50
+  group_commodity_tickers: [GLD, DBC]
+  group_commodity_max: 0.30
 
 # =============================================================================
 # OPTIMIZER
@@ -126,13 +182,15 @@ optimizer:
   risk_aversion: 1.0  # Balanced
   transaction_cost_penalty: 0.003
   use_uncertainty_adjustment: true
-  use_robust_optimization: false
+  use_robust_optimization: true
+  robust_kappa: 0.3
   solver: ECOS
   solver_verbose: false
   solver_max_iters: 10000
   eps_abs: 0.000001
   eps_rel: 0.000001
   slack_penalty_turnover: 100.0
+  realized_slippage_bps: 3.0
 
 # =============================================================================
 # STRESS TESTING
@@ -156,16 +214,33 @@ stress_testing:
     scale_factor: 0.9
 
 # =============================================================================
-# REGIME DETECTION - Keep for vol scaling only
+# REGIME DETECTION - BOCPD (replaces HMM + Wasserstein)
 # =============================================================================
 regime:
   enabled: true
-  hmm_n_regimes: 3
-  hmm_lookback_weeks: 156
-  hmm_min_observations: 78
-  wasserstein_short_window: 16
-  wasserstein_long_window: 64
-  wasserstein_z_threshold: 3.0
+  detector: bocpd
+  
+  # BOCPD settings (tuned for weekly returns)
+  bocpd_hazard: 0.03846    # 1/26 = ~6 months expected run length
+  bocpd_use_dynamic_hazard: true
+  bocpd_hazard_min: 0.01923  # 1/52 = ~1 year
+  bocpd_hazard_max: 0.125    # 1/8 = ~2 months
+  bocpd_hazard_vol_window: 4
+  bocpd_hazard_vol_z_window: 26
+  bocpd_use_volatility_scaling: true
+  bocpd_vol_scale_window: 4
+  bocpd_mu0: 0.0
+  bocpd_kappa0: 0.1
+  bocpd_alpha0: 2.0
+  bocpd_beta0: 2.0
+  bocpd_erl_stress: 4.0
+  bocpd_erl_risk_off: 8.0
+  bocpd_erl_sideways: 16.0
+  bocpd_cp_shift_mild: 0.10
+  bocpd_cp_shift_moderate: 0.25
+  bocpd_cp_shift_severe: 0.50
+  bocpd_max_run_length: 200
+  bocpd_features_enabled: false  # Disabled for initial testing
   
   # Moderate scaling - don't cut exposure too much
   risk_on_vol_scale: 1.0
@@ -256,6 +331,23 @@ evaluation:
   
   agents:
     enabled: false
+
+# =============================================================================
+# RAG (Retrieval-Augmented Generation)
+# =============================================================================
+rag:
+  enabled: true
+  enable_books: true
+  enable_decisions: true
+  books_index_dir: "C:\\Users\\Andrew\\projects\\agentic_ai_trader\\db\\vectorstore"
+  decision_store_dir: "data/rag/decisions"
+  decision_collection_name: "decision_traces"
+  embed_model: "text-embedding-3-large"
+  embed_dimensions: 1536
+  books_top_k: 4
+  decisions_top_k: 3
+  score_threshold: 0.25
+  book_categories: null  # null = all categories
 
 # =============================================================================
 # LOGGING

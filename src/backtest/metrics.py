@@ -131,13 +131,24 @@ class MetricsCalculator:
         self,
         returns: pd.Series,
         periods_per_year: int = 52,
+        min_vol: float = 0.01,
     ) -> float:
-        """Compute Sharpe ratio."""
+        """Compute Sharpe ratio.
+        
+        Args:
+            returns: Period returns.
+            periods_per_year: Annualization factor.
+            min_vol: Minimum annualized vol floor (default 1%) to prevent
+                     extreme Sharpe values when volatility is near zero.
+        """
         ann_return = self.annualized_return(returns, periods_per_year)
         ann_vol = self.volatility(returns, periods_per_year)
         
         if ann_vol == 0:
             return 0.0
+        
+        # Floor volatility to prevent astronomical Sharpe from near-zero vol
+        ann_vol = max(ann_vol, min_vol)
         
         return (ann_return - self.risk_free_rate) / ann_vol
     
@@ -145,13 +156,23 @@ class MetricsCalculator:
         self,
         returns: pd.Series,
         periods_per_year: int = 52,
+        min_vol: float = 0.01,
     ) -> float:
-        """Compute Sortino ratio."""
+        """Compute Sortino ratio.
+        
+        Args:
+            returns: Period returns.
+            periods_per_year: Annualization factor.
+            min_vol: Minimum downside vol floor (default 1%).
+        """
         ann_return = self.annualized_return(returns, periods_per_year)
         downside_vol = self.downside_volatility(returns, 0, periods_per_year)
         
         if downside_vol == 0:
             return 0.0
+        
+        # Floor downside volatility to prevent extreme Sortino values
+        downside_vol = max(downside_vol, min_vol)
         
         return (ann_return - self.risk_free_rate) / downside_vol
     

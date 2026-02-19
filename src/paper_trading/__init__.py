@@ -20,9 +20,11 @@ from src.paper_trading.benchmarks import (
 )
 from src.paper_trading.strategies import (
     TradingStrategy,
+    BacktestEngineStrategy,
     ModelOnlyStrategy,
     LLMEnhancedStrategy,
 )
+from src.paper_trading.tracker import PerformanceTracker
 
 __all__ = [
     # Core
@@ -38,6 +40,9 @@ __all__ = [
     "RiskParityBenchmark",
     # Strategies
     "TradingStrategy",
+    "BacktestEngineStrategy",
     "ModelOnlyStrategy",
     "LLMEnhancedStrategy",
+    # Tracker
+    "PerformanceTracker",
 ]

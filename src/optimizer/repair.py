@@ -75,7 +75,8 @@ def repair_weights(
         w_ref = np.ones(n) / n  # Equal weight
     
     # Build constraint builder
-    constraint_builder = ConstraintBuilder(settings.constraints)
+    tickers = settings.universe.get_tickers_with_cash()
+    constraint_builder = ConstraintBuilder(settings.constraints, tickers=tickers)
     
     # Define weight variable
     w = cp.Variable(n)
@@ -129,7 +130,7 @@ def repair_weights(
                     projection_distance=distance,
                     solver_used=str(solver),
                 )
-        except Exception as e:
+        except cp.error.SolverError as e:
             logger.debug(f"Repair solver {solver} failed: {e}")
             continue
     

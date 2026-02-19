@@ -209,7 +209,7 @@ class WassersteinShiftDetector:
             short_skew = stats.skew(short_vals)
             long_skew = stats.skew(long_vals)
             skew_shift = short_skew - long_skew
-        except Exception:
+        except (ValueError, FloatingPointError):
             skew_shift = 0.0
         
         # Determine severity

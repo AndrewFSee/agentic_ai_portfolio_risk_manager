@@ -1,11 +1,23 @@
 """
 Regime detection and awareness module.
 
-Provides HMM-based regime detection, Wasserstein distance-based
-distribution shift detection, and adaptive rebalancing for
-risk-aware portfolio management.
+Provides BOCPD-based regime detection (primary), legacy HMM-based regime
+detection, Wasserstein distance-based distribution shift detection, and
+adaptive rebalancing for risk-aware portfolio management.
 """
 
+from src.regime.bocpd_detector import (
+    BOCPDDetector,
+    BOCPDConfig,
+    BOCPDRegimeOutput,
+    BOCPDShiftOutput,
+    BOCPDModel,
+    run_bocpd_on_series,
+)
+from src.regime.consensus_detector import (
+    ConsensusDetector,
+    ConsensusConfig,
+)
 from src.regime.hmm_detector import (
     HMMRegimeDetector,
     HMMConfig,
@@ -29,13 +41,26 @@ from src.regime.adaptive_rebalance import (
 )
 
 __all__ = [
+    # BOCPD (primary)
+    "BOCPDDetector",
+    "BOCPDConfig",
+    "BOCPDRegimeOutput",
+    "BOCPDShiftOutput",
+    "BOCPDModel",
+    "run_bocpd_on_series",
+    # Consensus (HMM + BOCPD)
+    "ConsensusDetector",
+    "ConsensusConfig",
+    # Legacy HMM
     "HMMRegimeDetector",
     "HMMConfig",
     "RegimeState",
     "RegimeOutput",
+    # Legacy Wasserstein
     "WassersteinShiftDetector",
     "WassersteinConfig",
     "ShiftOutput",
+    # Adaptive rebalancing
     "AdaptiveRebalanceController",
     "AdaptiveRebalanceConfig",
     "TrendDetector",

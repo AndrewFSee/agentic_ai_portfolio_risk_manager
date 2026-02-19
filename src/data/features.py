@@ -152,6 +152,12 @@ class FeatureEngine:
             cross_features = self._compute_cross_asset_features(returns)
             all_features.append(cross_features)
         
+        # Compute macro features (VIX proxy, yield curve slope)
+        if self.config.macro.enabled:
+            macro_features = self._compute_macro_features(returns)
+            if not macro_features.empty:
+                all_features.append(macro_features)
+        
         # Combine all features
         combined = pd.concat(all_features, axis=1)
         
@@ -279,6 +285,72 @@ class FeatureEngine:
         
         return df
     
+    def _compute_macro_features(self, returns: pd.DataFrame) -> pd.DataFrame:
+        """
+        Compute macro features from existing price/return data.
+        
+        Features:
+        - VIX proxy: ratio of short-window realized vol to long-window realized
+          vol for SPY. Values > 1 indicate elevated volatility (risk-off signal).
+        - Yield curve slope proxy: rolling cumulative TLT-IEF return spread.
+          Positive = steepening (long bonds outperforming), negative = flattening.
+        
+        All features are strictly causal (use data up to t only).
+        
+        Args:
+            returns: Weekly returns DataFrame with ticker columns.
+            
+        Returns:
+            DataFrame with macro features under the "macro" ticker level.
+        """
+        features: dict[str, pd.Series] = {}
+        macro_cfg = self.config.macro
+        
+        # VIX proxy: realized vol ratio for SPY
+        if macro_cfg.vix_proxy_enabled and "SPY" in returns.columns:
+            spy_ret = returns["SPY"]
+            short_w = macro_cfg.vix_short_window
+            long_w = macro_cfg.vix_long_window
+            
+            short_vol = spy_ret.rolling(short_w).std()
+            long_vol = spy_ret.rolling(long_w).std()
+            
+            # Ratio (> 1 means elevated short-term vol)
+            vix_ratio = short_vol / long_vol.clip(lower=1e-8)
+            features["vix_proxy_ratio"] = vix_ratio
+            
+            # Also provide log ratio for symmetry
+            features["vix_proxy_log"] = np.log(vix_ratio.clip(lower=0.01))
+        
+        # Yield curve slope proxy: TLT - IEF rolling momentum spread
+        if macro_cfg.yield_curve_slope_enabled:
+            tlt_col = "TLT" if "TLT" in returns.columns else None
+            ief_col = "IEF" if "IEF" in returns.columns else None
+            
+            if tlt_col and ief_col:
+                window = macro_cfg.yield_curve_window
+                tlt_mom = returns[tlt_col].rolling(window).sum()
+                ief_mom = returns[ief_col].rolling(window).sum()
+                features["yield_curve_slope"] = tlt_mom - ief_mom
+                
+                # Short-term slope (4w)
+                tlt_mom_short = returns[tlt_col].rolling(4).sum()
+                ief_mom_short = returns[ief_col].rolling(4).sum()
+                features["yield_curve_slope_4w"] = tlt_mom_short - ief_mom_short
+        
+        if not features:
+            return pd.DataFrame(index=returns.index)
+        
+        df = pd.DataFrame(features, index=returns.index)
+        
+        # Add "macro" as ticker level for consistency with cross-asset features
+        df.columns = pd.MultiIndex.from_product(
+            [["macro"], df.columns],
+            names=["ticker", "feature"],
+        )
+        
+        return df
+    
     def compute_target(
         self,
         returns: pd.DataFrame,
@@ -385,5 +457,11 @@ class FeatureEngine:
             result = pd.concat([ticker_features, cross_features], axis=1)
         else:
             result = ticker_features
+        
+        # Get macro features (VIX proxy, yield curve slope)
+        if "macro" in features.columns.get_level_values("ticker"):
+            macro_features = features["macro"]
+            macro_features.columns = [f"macro_{c}" for c in macro_features.columns]
+            result = pd.concat([result, macro_features], axis=1)
         
         return result

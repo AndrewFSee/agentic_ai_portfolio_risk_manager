@@ -171,6 +171,8 @@ class GBMModel(ModelProvider):
         Train the GBM model(s).
         
         For ensemble uncertainty, trains multiple models with different seeds.
+        Optionally applies exponential decay sample weighting so recent
+        observations receive higher importance.
         
         Args:
             X: Feature DataFrame.
@@ -184,6 +186,24 @@ class GBMModel(ModelProvider):
         
         self._feature_names = list(X.columns)
         self._models = []
+        
+        # Compute exponential decay sample weights if configured
+        decay_rate = getattr(self.config, "sample_weight_decay", 0.0)
+        if decay_rate > 0 and len(X) > 1:
+            n_samples = len(X)
+            # Age 0 for most recent, n-1 for oldest
+            ages = np.arange(n_samples - 1, -1, -1, dtype=float)
+            decay_weights = np.exp(-decay_rate * ages)
+            # Normalize so mean weight ≈ 1 (doesn't change relative ordering)
+            decay_weights = decay_weights / decay_weights.mean()
+            if sample_weight is not None:
+                sample_weight = sample_weight * decay_weights
+            else:
+                sample_weight = decay_weights
+            logger.info(
+                f"Applied exponential sample weighting: decay={decay_rate}, "
+                f"oldest_weight={decay_weights[0]:.3f}, newest_weight={decay_weights[-1]:.3f}"
+            )
         
         if self.config.uncertainty_method.value == "ensemble":
             # Train multiple models with different seeds

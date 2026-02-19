@@ -215,6 +215,72 @@ def _select_price_column(
             raise ValueError(f"No Close or Adj Close column for {ticker}")
 
 
+def download_cash_yield(
+    start_date: str,
+    end_date: str,
+    yield_ticker: str = "^IRX",
+    weekly_index: pd.DatetimeIndex | None = None,
+) -> pd.Series:
+    """
+    Download the risk-free rate and convert to weekly returns.
+
+    ^IRX reports the 13-week T-Bill *annualised* yield in percentage points
+    (e.g. 4.2 means 4.2 % pa).  We convert to a weekly continuously-
+    compounded return:  r_weekly = (1 + rate/100)^(1/52) - 1.
+
+    The daily series is resampled to W-FRI (last observation of the week)
+    and forward-filled so every week has a value.
+
+    Args:
+        start_date: Start date string (YYYY-MM-DD).
+        end_date: End date string (YYYY-MM-DD).
+        yield_ticker: Yahoo Finance ticker for the rate (default ^IRX).
+        weekly_index: If provided, reindex to this DatetimeIndex and ffill.
+
+    Returns:
+        pd.Series of weekly cash returns indexed by date.
+    """
+    try:
+        df = yf.download(yield_ticker, start=start_date, end=end_date, progress=False)
+        if len(df) == 0:
+            logger.warning(f"No data for {yield_ticker}; falling back to 0% cash yield.")
+            if weekly_index is not None:
+                return pd.Series(0.0, index=weekly_index, name="CASH")
+            return pd.Series(dtype=float, name="CASH")
+
+        # Extract Close (^IRX is a rate, not an equity — Adj Close == Close)
+        close = df["Close"]
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        close = close.dropna()
+
+        # Resample to weekly
+        weekly_rate = close.resample("W-FRI").last().ffill()
+
+        # Convert annualised % to weekly return
+        # r_week = (1 + rate/100)^(1/52) - 1
+        weekly_return = (1.0 + weekly_rate / 100.0) ** (1.0 / 52.0) - 1.0
+        weekly_return.name = "CASH"
+
+        # Align to the provided index if given
+        if weekly_index is not None:
+            weekly_return = weekly_return.reindex(weekly_index).ffill().bfill()
+            # Any remaining NaNs → 0
+            weekly_return = weekly_return.fillna(0.0)
+
+        logger.info(
+            f"Cash yield ({yield_ticker}): mean {weekly_return.mean()*52*100:.2f}% pa, "
+            f"range {weekly_return.min()*52*100:.2f}%–{weekly_return.max()*52*100:.2f}% pa"
+        )
+        return weekly_return
+
+    except Exception as e:
+        logger.warning(f"Failed to download cash yield from {yield_ticker}: {e}. Using 0%.")
+        if weekly_index is not None:
+            return pd.Series(0.0, index=weekly_index, name="CASH")
+        return pd.Series(dtype=float, name="CASH")
+
+
 def download_and_process(
     tickers: list[str],
     start_date: str,

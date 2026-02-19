@@ -4,8 +4,11 @@ Portfolio optimizer using CVXPY.
 Solves the constrained portfolio optimization problem.
 """
 
+from __future__ import annotations
+
+import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
 import cvxpy as cp
 import numpy as np
@@ -17,6 +20,9 @@ from src.optimizer.constraint_checker import compute_constraint_violations_from_
 from src.optimizer.objective import ObjectiveBuilder
 from src.optimizer.repair import repair_weights, check_and_repair_renormalization
 from src.signals import SignalOutput
+
+if TYPE_CHECKING:
+    from src.agents.base import ConstraintOverride
 
 
 @dataclass
@@ -83,7 +89,7 @@ class PortfolioOptimizer:
         self.tickers = settings.universe.get_tickers_with_cash()
         self.n_assets = len(self.tickers)
         
-        self.constraint_builder = ConstraintBuilder(settings.constraints)
+        self.constraint_builder = ConstraintBuilder(settings.constraints, tickers=self.tickers)
         self.objective_builder = ObjectiveBuilder(
             settings.optimizer,
             settings.signals,
@@ -111,6 +117,7 @@ class PortfolioOptimizer:
         Sigma: np.ndarray,
         prev_weights: np.ndarray | None = None,
         scenario_returns: np.ndarray | None = None,
+        constraint_overrides: list[ConstraintOverride] | None = None,
     ) -> OptimizationResult:
         """
         Solve the portfolio optimization problem.
@@ -123,6 +130,7 @@ class PortfolioOptimizer:
             Sigma: Covariance matrix (n x n).
             prev_weights: Previous weights for turnover (n,).
             scenario_returns: Stress scenario returns (k x n).
+            constraint_overrides: Agent constraint overrides to apply before solving.
             
         Returns:
             OptimizationResult with optimal weights.
@@ -131,6 +139,37 @@ class PortfolioOptimizer:
         start_time = time.time()
         
         n = self.n_assets
+        
+        # Apply agent constraint overrides (temporarily patch config)
+        applied_overrides: list[ConstraintOverride] = []
+        if constraint_overrides:
+            applied_overrides = self.constraint_builder.apply_overrides(constraint_overrides)
+        
+        try:
+            result = self._solve_inner(signals, Sigma, prev_weights, scenario_returns, n, start_time)
+        finally:
+            # Always restore original config values
+            if applied_overrides:
+                self.constraint_builder.reset_overrides()
+        
+        # Record which overrides were applied in diagnostics
+        if applied_overrides:
+            result.diagnostics["constraint_overrides_applied"] = [
+                ov.to_dict() for ov in applied_overrides
+            ]
+        
+        return result
+    
+    def _solve_inner(
+        self,
+        signals: SignalOutput,
+        Sigma: np.ndarray,
+        prev_weights: np.ndarray | None,
+        scenario_returns: np.ndarray | None,
+        n: int,
+        start_time: float,
+    ) -> OptimizationResult:
+        """Core optimization logic (called within override context)."""
         
         # Extract mu and sigma from signals
         mu, sigma_model = signals.to_arrays(self.tickers)
@@ -174,7 +213,7 @@ class PortfolioOptimizer:
             try:
                 problem.solve(solver=cp.SCS, verbose=False, max_iters=5000)
                 solver_status = problem.status
-            except Exception as e2:
+            except cp.error.SolverError as e2:
                 logger.warning(f"Backup solver also failed: {e2}")
         
         solve_time = time.time() - start_time
@@ -262,7 +301,7 @@ class PortfolioOptimizer:
             # Main optimization failed - try repair
             # Log structured infeasibility diagnostics
             infeasibility_diag = {
-                "rebalance_timestamp": rebalance_date.isoformat() if rebalance_date else None,
+                "rebalance_timestamp": None,  # Diagnostic only
                 "solver": self.settings.optimizer.solver.value,
                 "status": solver_status,
                 "constraint_limits": {
@@ -449,5 +488,5 @@ class PortfolioOptimizer:
         try:
             problem.solve(solver=self._solver)
             return problem.status == "optimal"
-        except Exception:
+        except cp.error.SolverError:
             return False

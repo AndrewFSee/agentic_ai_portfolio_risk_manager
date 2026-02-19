@@ -14,6 +14,8 @@ from loguru import logger
 
 from src.agents.base import Agent, AgentContext, AgentResult
 from src.llm_agents.client import LLMClient, LLMConfig, LLMMessage, ToolDefinition
+from src.llm_agents.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
+from src.rag.context_builder import RAGContextBuilder
 
 
 @dataclass
@@ -53,6 +55,8 @@ class LLMAgent(Agent):
         self,
         llm_config: LLMConfig | None = None,
         llm_client: LLMClient | None = None,
+        rag_builder: RAGContextBuilder | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         """
         Initialize LLM agent.
@@ -60,6 +64,8 @@ class LLMAgent(Agent):
         Args:
             llm_config: Configuration for LLM (creates new client if provided).
             llm_client: Existing client to reuse (for shared context).
+            rag_builder: RAG context builder (shared across agents).
+            circuit_breaker: Shared circuit breaker (creates default if None).
         """
         if llm_client:
             self.llm = llm_client
@@ -68,6 +74,12 @@ class LLMAgent(Agent):
         else:
             # Default: cheap OpenAI model
             self.llm = LLMClient(LLMConfig())
+        
+        # RAG context builder (may be None if RAG is disabled)
+        self.rag_builder = rag_builder
+        
+        # Circuit breaker for LLM calls
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
         
         # Register tools
         self._register_tools()
@@ -154,9 +166,17 @@ Always cite specific data and metrics to support your analysis."""
         """Build the task-specific prompt. Override in subclasses."""
         pass
     
+    @property
+    def json_mode(self) -> bool:
+        """If True, request JSON output from the LLM. Override in subclasses."""
+        return False
+    
     def run(self, context: AgentContext, **kwargs: Any) -> LLMAgentResult:
         """
         Execute the LLM agent.
+        
+        Checks the circuit breaker before making the LLM call.
+        If the circuit is open, returns a graceful degradation result.
         
         Args:
             context: Current market context.
@@ -175,11 +195,40 @@ Always cite specific data and metrics to support your analysis."""
                 error="Insufficient context data",
             )
         
+        # Circuit breaker check
+        if not self.circuit_breaker.allow_request():
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            return LLMAgentResult(
+                agent_name=self.name,
+                success=False,
+                error=f"Circuit breaker OPEN (state={self.circuit_breaker.state.value})",
+                execution_time_ms=elapsed_ms,
+            )
+        
         try:
+            # Build RAG context if available
+            rag_context = ""
+            if self.rag_builder is not None:
+                try:
+                    rag_context = self.rag_builder.build_context(
+                        agent_name=self.name,
+                        tickers=context.tickers,
+                        regime=kwargs.get("regime"),
+                        query_hint=kwargs.get("rag_query_hint"),
+                        weights=context.prev_weights,
+                    )
+                except Exception as e:
+                    logger.warning(f"RAG context build failed for {self.name}: {e}")
+            
+            # Build task prompt with optional RAG context
+            task_prompt = self._build_task_prompt(context, **kwargs)
+            if rag_context:
+                task_prompt = f"{task_prompt}\n\n{rag_context}"
+            
             # Build messages
             messages = [
                 LLMMessage(role="system", content=self.system_prompt),
-                LLMMessage(role="user", content=self._build_task_prompt(context, **kwargs)),
+                LLMMessage(role="user", content=task_prompt),
             ]
             
             # Get response
@@ -187,12 +236,15 @@ Always cite specific data and metrics to support your analysis."""
                 messages=messages,
                 tools=self._get_tools(),
                 auto_execute_tools=True,
+                response_format={"type": "json_object"} if self.json_mode else None,
             )
             
             # Parse response into structured output
             outputs, rationale, confidence = self._parse_response(response.content, context)
             
             elapsed_ms = (time.perf_counter() - start_time) * 1000
+            
+            self.circuit_breaker.record_success()
             
             return LLMAgentResult(
                 agent_name=self.name,
@@ -208,6 +260,7 @@ Always cite specific data and metrics to support your analysis."""
             
         except Exception as e:
             logger.error(f"LLM agent {self.name} failed: {e}")
+            self.circuit_breaker.record_failure()
             return LLMAgentResult(
                 agent_name=self.name,
                 success=False,

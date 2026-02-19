@@ -2,13 +2,15 @@
 Trading strategies for paper trading.
 
 Provides:
-- ModelOnlyStrategy: Uses quantitative model signals
+- BacktestEngineStrategy: Uses full BacktestEngineV2 pipeline (K+G ensemble, BOCPD)
+- ModelOnlyStrategy: Uses quantitative model signals (simpler fallback)
 - LLMEnhancedStrategy: Model signals + LLM agent recommendations
 """
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -77,6 +79,145 @@ class TradingStrategy(ABC):
         self.decisions.append(decision)
 
 
+class BacktestEngineStrategy(TradingStrategy):
+    """
+    Strategy using the full BacktestEngineV2 pipeline.
+
+    Runs the precision-weighted K+G ensemble with BOCPD regime
+    detection and the tuned optimizer — identical to the backtest
+    engine that produced the validated Sharpe results.
+    """
+
+    def __init__(
+        self,
+        tickers: list[str],
+        config_path: str = "config/tuned.yaml",
+        backtest_start: str = "2024-01-01",
+        warmup_years: int = 3,
+        enable_agents: bool = False,
+    ):
+        super().__init__("backtest_engine", tickers)
+        self.config_path = config_path
+        self.backtest_start = backtest_start
+        self.warmup_years = warmup_years
+        self.enable_agents = enable_agents
+        self._last_regime: str | None = None
+        self._last_confidence: float | None = None
+
+    def generate_weights(
+        self,
+        prices: pd.DataFrame,
+        current_weights: dict[str, float],
+        **kwargs: Any,
+    ) -> StrategyDecision:
+        """Generate weights using the full BacktestEngineV2 pipeline."""
+        from src.config import load_config
+        from src.data import DataPreprocessor, FeatureEngine, download_and_process
+        from src.backtest import BacktestEngineV2
+
+        settings = load_config(self.config_path)
+        tickers = list(settings.universe.tickers)
+
+        end_date = pd.Timestamp.now().strftime("%Y-%m-%d")
+        data_start = (
+            pd.Timestamp(self.backtest_start)
+            - pd.DateOffset(years=self.warmup_years)
+        )
+        data_start_str = data_start.strftime("%Y-%m-%d")
+
+        output_path = Path("runs/paper_trading_engine")
+        output_path.mkdir(parents=True, exist_ok=True)
+        processed_dir = output_path / "data" / "processed"
+
+        logger.info(f"BacktestEngineStrategy: downloading data {data_start_str} → {end_date}")
+        weekly_prices, weekly_returns, fingerprint = download_and_process(
+            tickers=tickers,
+            start_date=data_start_str,
+            end_date=end_date,
+            cache_dir=processed_dir,
+            force_adj_close=True,
+        )
+
+        # Configure settings
+        settings.universe.tickers = list(weekly_prices.columns)
+        settings.data.start_date = self.backtest_start
+        settings.data.end_date = end_date
+        settings.data.raw_dir = output_path / "data" / "raw"
+        settings.data.processed_dir = processed_dir
+        settings.logging.artifacts_dir = output_path
+        settings.evaluation.enable_decision_trace = True
+        settings.evaluation.enable_benchmarks = False
+
+        if not self.enable_agents:
+            settings.evaluation.agents.enable_llm_agents = False
+
+        preprocessor = DataPreprocessor(
+            universe_config=settings.universe,
+            data_config=settings.data,
+        )
+        feature_engine = FeatureEngine(
+            universe_config=settings.universe,
+            feature_config=settings.features,
+            processed_dir=processed_dir,
+            kalman_config=settings.models.kalman,
+        )
+        engine = BacktestEngineV2(
+            settings=settings,
+            preprocessor=preprocessor,
+            feature_engine=feature_engine,
+        )
+
+        result = engine.run(
+            start_date=pd.Timestamp(self.backtest_start),
+            end_date=pd.Timestamp(end_date),
+        )
+
+        if not result.rebalance_records:
+            logger.warning("BacktestEngineV2 produced no rebalance records, equal weight fallback")
+            weight = 1.0 / len(tickers)
+            return StrategyDecision(
+                timestamp=datetime.now(),
+                target_weights={t: weight for t in tickers},
+                reasoning="BacktestEngineV2 produced no rebalance records",
+                confidence=0.3,
+            )
+
+        last_record = result.rebalance_records[-1]
+        target_weights = {t: w for t, w in last_record.weights.items() if w > 0.001}
+
+        # Extract regime info from decision trace
+        reasoning_parts = [f"BacktestEngineV2 ({len(result.rebalance_records)} rebalances)"]
+        confidence = 0.80
+
+        if result.decision_trace_records:
+            trace = result.decision_trace_records[-1]
+            regime = trace.regime_state or {}
+            regime_label = regime.get("regime_label", "unknown")
+            self._last_regime = regime_label
+            reasoning_parts.append(f"regime={regime_label}")
+            if trace.confidence_score is not None:
+                cs = trace.confidence_score
+                self._last_confidence = cs if cs <= 1 else cs / 100.0
+                confidence = self._last_confidence
+                reasoning_parts.append(f"conf={cs:.1f}%")
+
+        # Metrics summary
+        sharpe = result.metrics.get("sharpe_ratio", 0.0)
+        cagr = result.metrics.get("annualized_return", 0.0)
+        reasoning_parts.append(f"sharpe={sharpe:.2f}")
+        reasoning_parts.append(f"cagr={cagr:.1%}")
+
+        decision = StrategyDecision(
+            timestamp=datetime.now(),
+            target_weights=target_weights,
+            reasoning=" | ".join(reasoning_parts),
+            confidence=confidence,
+            model_weights=target_weights,
+        )
+        self.record_decision(decision)
+        return decision
+
+
 class ModelOnlyStrategy(TradingStrategy):
     """
     Strategy using only quantitative model signals.
@@ -103,16 +244,15 @@ class ModelOnlyStrategy(TradingStrategy):
         
         from src.config import load_config
         from src.models import create_model
+        from src.models.registry import get_model_input_type
         
         self._config = load_config(self.config_path)
         
-        # Create each model from config
+        # create_model expects the full ModelConfig, not individual sub-configs
         self._models = {}
         for model_name in self._config.models.enabled_models:
             try:
-                model_cfg = getattr(self._config.models, model_name, None)
-                if model_cfg:
-                    self._models[model_name] = create_model(model_name, model_cfg)
+                self._models[model_name] = create_model(model_name, self._config.models)
             except Exception as e:
                 logger.warning(f"Failed to create model {model_name}: {e}")
         
@@ -156,7 +296,7 @@ class ModelOnlyStrategy(TradingStrategy):
             else:
                 weights = np.ones(n) / n
             
-        except Exception as e:
+        except np.linalg.LinAlgError as e:
             logger.warning(f"Optimization failed ({e}), using equal weight")
             weights = np.ones(n) / n
         
@@ -170,6 +310,7 @@ class ModelOnlyStrategy(TradingStrategy):
     ) -> StrategyDecision:
         """Generate weights using quantitative models."""
         self._load_components()
+        from src.models.registry import get_model_input_type
         
         # Calculate returns
         returns = prices.pct_change().dropna()
@@ -184,12 +325,48 @@ class ModelOnlyStrategy(TradingStrategy):
                 confidence=0.3,
             )
         
+        # Compute log prices for Kalman-type models
+        log_prices = np.log(prices.dropna())
+        
         # Generate forecasts from each model
-        forecasts = {}
+        forecasts: dict[str, dict[str, tuple[float, float]]] = {}
         for name, model in self._models.items():
             try:
-                model_forecasts = model.forecast(returns)
-                forecasts[name] = model_forecasts
+                input_type = get_model_input_type(name)
+                ticker_forecasts: dict[str, tuple[float, float]] = {}
+                
+                for ticker in self.tickers:
+                    if ticker not in prices.columns:
+                        continue
+                    
+                    if input_type == "log_prices":
+                        # Kalman: fit with log-prices, predict
+                        y = log_prices[ticker].dropna()
+                        if len(y) < 52:
+                            continue
+                        model.fit(pd.DataFrame(), y)
+                        output = model.predict_single(pd.DataFrame())
+                    else:
+                        # Feature-based (GBM, Bayesian): use returns as simple features
+                        ticker_returns = returns[ticker].dropna()
+                        if len(ticker_returns) < 52:
+                            continue
+                        # Build simple lagged features
+                        X = pd.DataFrame({
+                            f"{ticker}_lag1": ticker_returns.shift(1),
+                            f"{ticker}_lag2": ticker_returns.shift(2),
+                            f"{ticker}_lag4": ticker_returns.shift(4),
+                        }).dropna()
+                        y = ticker_returns.loc[X.index]
+                        if len(X) < 52:
+                            continue
+                        model.fit(X, y)
+                        output = model.predict_single(X.iloc[[-1]])
+                    
+                    ticker_forecasts[ticker] = (output.mu, output.sigma)
+                
+                if ticker_forecasts:
+                    forecasts[name] = ticker_forecasts
             except Exception as e:
                 logger.warning(f"Model {name} failed: {e}")
         
@@ -202,8 +379,8 @@ class ModelOnlyStrategy(TradingStrategy):
                 confidence=0.3,
             )
         
-        # Combine forecasts (simple average for now)
-        combined = {}
+        # Combine forecasts (simple average across models)
+        combined: dict[str, tuple[float, float]] = {}
         for ticker in self.tickers:
             mus = []
             sigmas = []

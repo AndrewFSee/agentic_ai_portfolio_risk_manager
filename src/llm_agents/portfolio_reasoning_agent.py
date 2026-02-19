@@ -13,6 +13,7 @@ from loguru import logger
 from src.agents.base import AgentContext
 from src.llm_agents.base import LLMAgent, LLMAgentResult
 from src.llm_agents.client import LLMConfig, LLMClient, ToolDefinition
+from src.rag.context_builder import RAGContextBuilder
 
 
 class PortfolioReasoningAgent(LLMAgent):
@@ -32,8 +33,10 @@ class PortfolioReasoningAgent(LLMAgent):
         self,
         llm_config: LLMConfig | None = None,
         llm_client: LLMClient | None = None,
+        rag_builder: RAGContextBuilder | None = None,
+        circuit_breaker: Any | None = None,
     ) -> None:
-        super().__init__(llm_config, llm_client)
+        super().__init__(llm_config, llm_client, rag_builder=rag_builder, circuit_breaker=circuit_breaker)
     
     @property
     def name(self) -> str:

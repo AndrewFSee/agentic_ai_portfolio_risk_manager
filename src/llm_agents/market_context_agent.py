@@ -14,6 +14,7 @@ from src.agents.base import AgentContext
 from src.llm_agents.base import LLMAgent, LLMAgentResult
 from src.llm_agents.client import LLMConfig, LLMClient, ToolDefinition
 from src.llm_agents.polygon_tools import PolygonMCPClient, create_polygon_tools
+from src.rag.context_builder import RAGContextBuilder
 
 
 class MarketContextAgent(LLMAgent):
@@ -34,15 +35,21 @@ class MarketContextAgent(LLMAgent):
         llm_config: LLMConfig | None = None,
         llm_client: LLMClient | None = None,
         polygon_client: PolygonMCPClient | None = None,
+        rag_builder: RAGContextBuilder | None = None,
+        circuit_breaker: Any | None = None,
     ) -> None:
-        super().__init__(llm_config, llm_client)
+        super().__init__(llm_config, llm_client, rag_builder=rag_builder, circuit_breaker=circuit_breaker)
         
         # Initialize Polygon client and tools
         self.polygon = polygon_client or PolygonMCPClient()
         self._polygon_tools = create_polygon_tools(self.polygon)
         
-        # Register tools with LLM client
-        self.llm.register_tools(self._polygon_tools)
+        # Tools are passed per-request via _get_tools() — NOT registered
+        # on the shared LLMClient — to isolate tool scope per agent.
+    
+    def _get_tools(self) -> list[ToolDefinition]:
+        """Return Polygon tools scoped to this agent only."""
+        return self._polygon_tools
     
     @property
     def name(self) -> str:
@@ -66,7 +73,6 @@ You have access to these tools:
 - get_ticker_news: Fetch recent news for a ticker
 - get_ticker_details: Get company information
 - get_market_status: Check market open/closed status
-- get_price_data: Fetch recent price bars
 
 Be concise and focus on actionable insights. Highlight:
 - Major news events affecting portfolio assets

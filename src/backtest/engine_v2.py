@@ -26,6 +26,7 @@ from loguru import logger
 
 from src.config import Settings, SplitConfig, CalibrationConfig
 from src.data import DataPreprocessor, FeatureEngine
+from src.data.data_loader import download_cash_yield
 from src.models import (
     ModelProvider,
     ModelOutput,
@@ -52,7 +53,12 @@ from src.logging.decision_trace import (
     compute_binding_constraints,
 )
 from src.agents import AgentOrchestrator, create_agent_context, OrchestratorConfig
+from src.llm_agents.orchestrator import MultiAgentOrchestrator, create_orchestrator
 from src.regime import (
+    BOCPDDetector,
+    BOCPDConfig,
+    ConsensusDetector,
+    ConsensusConfig,
     HMMRegimeDetector,
     WassersteinShiftDetector,
     HMMConfig,
@@ -321,6 +327,20 @@ class BacktestEngineV2:
         self.optimizer = PortfolioOptimizer(settings)
         self.metrics_calc = MetricsCalculator()
         
+        # Initialize decision store for agent feedback/memory (if agents + RAG enabled)
+        self.decision_store = None
+        if self.agents_config.enabled:
+            try:
+                from src.rag.decision_store import DecisionStore
+                rag_cfg = getattr(settings, "rag", None)
+                persist_dir = "data/rag/decisions"
+                if rag_cfg and hasattr(rag_cfg, "decision_store_dir"):
+                    persist_dir = str(rag_cfg.decision_store_dir)
+                self.decision_store = DecisionStore(persist_dir=persist_dir)
+                logger.info("Decision store initialized for agent feedback")
+            except Exception as e:
+                logger.debug(f"Decision store not available: {e}")
+        
         # Initialize agent orchestrator (if enabled)
         self.agent_orchestrator: AgentOrchestrator | None = None
         if self.agents_config.enabled:
@@ -333,31 +353,136 @@ class BacktestEngineV2:
             self.agent_orchestrator = AgentOrchestrator(orchestrator_config)
             logger.info(f"Agent orchestrator enabled with agents: {self.agents_config.enabled_agents}")
         
+        # Initialize LLM agent orchestrator (if enabled)
+        self.llm_orchestrator: MultiAgentOrchestrator | None = None
+        if self.agents_config.enable_llm_agents:
+            try:
+                import os
+                polygon_key = os.environ.get("POLYGON_API_KEY")
+                rag_cfg = getattr(settings, "rag", None)
+                # Convert pydantic RAGSettings → dataclass RAGConfig if needed
+                if rag_cfg is not None and hasattr(rag_cfg, "to_rag_config"):
+                    rag_cfg = rag_cfg.to_rag_config()
+                self.llm_orchestrator = create_orchestrator(
+                    polygon_api_key=polygon_key,
+                    enable_strategy_tuning=self.agents_config.enable_strategy_tuning,
+                    provider=self.agents_config.llm_provider,
+                    rag_config=rag_cfg,
+                )
+                logger.info("LLM agent orchestrator enabled")
+            except Exception as e:
+                logger.warning(f"Failed to initialize LLM orchestrator: {e}")
+        
         # Initialize regime detection (if enabled)
         self.regime_config = settings.regime
         self.hmm_detector: HMMRegimeDetector | None = None
         self.wasserstein_detector: WassersteinShiftDetector | None = None
+        self.bocpd_detector: BOCPDDetector | None = None
+        self.consensus_detector: ConsensusDetector | None = None
         self.regime_aggregator: RegimeAwareAggregator | None = None
         
         if self.regime_config.enabled:
-            try:
+            detector_type = getattr(self.regime_config, "detector", "hmm")
+            
+            if detector_type == "consensus":
+                # Consensus detector (runs both BOCPD + HMM in parallel)
+                bocpd_config = BOCPDConfig(
+                    hazard=self.regime_config.bocpd_hazard,
+                    use_dynamic_hazard=self.regime_config.bocpd_use_dynamic_hazard,
+                    hazard_min=self.regime_config.bocpd_hazard_min,
+                    hazard_max=self.regime_config.bocpd_hazard_max,
+                    hazard_vol_window=self.regime_config.bocpd_hazard_vol_window,
+                    hazard_vol_z_window=self.regime_config.bocpd_hazard_vol_z_window,
+                    use_volatility_scaling=self.regime_config.bocpd_use_volatility_scaling,
+                    vol_scale_window=self.regime_config.bocpd_vol_scale_window,
+                    mu0=self.regime_config.bocpd_mu0,
+                    kappa0=self.regime_config.bocpd_kappa0,
+                    alpha0=self.regime_config.bocpd_alpha0,
+                    beta0=self.regime_config.bocpd_beta0,
+                    erl_stress=self.regime_config.bocpd_erl_stress,
+                    erl_risk_off=self.regime_config.bocpd_erl_risk_off,
+                    erl_sideways=self.regime_config.bocpd_erl_sideways,
+                    cp_shift_mild=self.regime_config.bocpd_cp_shift_mild,
+                    cp_shift_moderate=self.regime_config.bocpd_cp_shift_moderate,
+                    cp_shift_severe=self.regime_config.bocpd_cp_shift_severe,
+                    max_run_length=self.regime_config.bocpd_max_run_length,
+                    risk_on_vol_scale=self.regime_config.risk_on_vol_scale,
+                    sideways_vol_scale=self.regime_config.sideways_vol_scale,
+                    risk_off_vol_scale=self.regime_config.risk_off_vol_scale,
+                    stress_vol_scale=self.regime_config.stress_vol_scale,
+                    high_entropy_shrinkage=self.regime_config.high_entropy_shrinkage,
+                )
                 hmm_config = HMMConfig(
                     n_regimes=self.regime_config.hmm_n_regimes,
                     lookback_weeks=self.regime_config.hmm_lookback_weeks,
                     min_observations=self.regime_config.hmm_min_observations,
                 )
-                self.hmm_detector = HMMRegimeDetector(hmm_config)
-                logger.info(f"HMM regime detector enabled with {self.regime_config.hmm_n_regimes} regimes")
-            except ImportError:
-                logger.warning("hmmlearn not installed - HMM regime detection disabled")
-            
-            wasserstein_config = WassersteinConfig(
-                short_window=self.regime_config.wasserstein_short_window,
-                long_window=self.regime_config.wasserstein_long_window,
-                z_threshold_moderate=self.regime_config.wasserstein_z_threshold,
-            )
-            self.wasserstein_detector = WassersteinShiftDetector(wasserstein_config)
-            logger.info("Wasserstein shift detector enabled")
+                wasserstein_config = WassersteinConfig(
+                    short_window=self.regime_config.wasserstein_short_window,
+                    long_window=self.regime_config.wasserstein_long_window,
+                    z_threshold_moderate=self.regime_config.wasserstein_z_threshold,
+                )
+                consensus_config = ConsensusConfig(
+                    bocpd_config=bocpd_config,
+                    hmm_config=hmm_config,
+                    wasserstein_config=wasserstein_config,
+                    policy="conservative",
+                )
+                self.consensus_detector = ConsensusDetector(consensus_config)
+                # Set bocpd_detector reference so BOCPD features and existing
+                # call sites work transparently
+                self.bocpd_detector = self.consensus_detector.bocpd
+                logger.info("Consensus regime detector enabled (BOCPD + HMM)")
+            elif detector_type == "bocpd":
+                # BOCPD detector (replaces both HMM + Wasserstein)
+                bocpd_config = BOCPDConfig(
+                    hazard=self.regime_config.bocpd_hazard,
+                    use_dynamic_hazard=self.regime_config.bocpd_use_dynamic_hazard,
+                    hazard_min=self.regime_config.bocpd_hazard_min,
+                    hazard_max=self.regime_config.bocpd_hazard_max,
+                    hazard_vol_window=self.regime_config.bocpd_hazard_vol_window,
+                    hazard_vol_z_window=self.regime_config.bocpd_hazard_vol_z_window,
+                    use_volatility_scaling=self.regime_config.bocpd_use_volatility_scaling,
+                    vol_scale_window=self.regime_config.bocpd_vol_scale_window,
+                    mu0=self.regime_config.bocpd_mu0,
+                    kappa0=self.regime_config.bocpd_kappa0,
+                    alpha0=self.regime_config.bocpd_alpha0,
+                    beta0=self.regime_config.bocpd_beta0,
+                    erl_stress=self.regime_config.bocpd_erl_stress,
+                    erl_risk_off=self.regime_config.bocpd_erl_risk_off,
+                    erl_sideways=self.regime_config.bocpd_erl_sideways,
+                    cp_shift_mild=self.regime_config.bocpd_cp_shift_mild,
+                    cp_shift_moderate=self.regime_config.bocpd_cp_shift_moderate,
+                    cp_shift_severe=self.regime_config.bocpd_cp_shift_severe,
+                    max_run_length=self.regime_config.bocpd_max_run_length,
+                    risk_on_vol_scale=self.regime_config.risk_on_vol_scale,
+                    sideways_vol_scale=self.regime_config.sideways_vol_scale,
+                    risk_off_vol_scale=self.regime_config.risk_off_vol_scale,
+                    stress_vol_scale=self.regime_config.stress_vol_scale,
+                    high_entropy_shrinkage=self.regime_config.high_entropy_shrinkage,
+                )
+                self.bocpd_detector = BOCPDDetector(bocpd_config)
+                logger.info("BOCPD regime detector enabled (replaces HMM + Wasserstein)")
+            else:
+                # Legacy HMM + Wasserstein
+                try:
+                    hmm_config = HMMConfig(
+                        n_regimes=self.regime_config.hmm_n_regimes,
+                        lookback_weeks=self.regime_config.hmm_lookback_weeks,
+                        min_observations=self.regime_config.hmm_min_observations,
+                    )
+                    self.hmm_detector = HMMRegimeDetector(hmm_config)
+                    logger.info(f"HMM regime detector enabled with {self.regime_config.hmm_n_regimes} regimes")
+                except ImportError:
+                    logger.warning("hmmlearn not installed - HMM regime detection disabled")
+                
+                wasserstein_config = WassersteinConfig(
+                    short_window=self.regime_config.wasserstein_short_window,
+                    long_window=self.regime_config.wasserstein_long_window,
+                    z_threshold_moderate=self.regime_config.wasserstein_z_threshold,
+                )
+                self.wasserstein_detector = WassersteinShiftDetector(wasserstein_config)
+                logger.info("Wasserstein shift detector enabled")
             
             # Create regime-aware aggregator with configured adjustments
             # Use canonical mapping helper
@@ -538,10 +663,86 @@ class BacktestEngineV2:
         
         for model_name in self.enabled_models:
             for ticker in self.tickers:
+                # Skip synthetic CASH asset — no features or prices to model
+                if self._cash_enabled and ticker == self._cash_ticker:
+                    continue
                 model = create_model(model_name, self.settings.models)
                 models[(model_name, ticker)] = model
         
         return models
+    
+    def _add_bocpd_features(
+        self,
+        features: pd.DataFrame,
+        returns: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """
+        Add BOCPD-derived features to existing feature DataFrame.
+        
+        Runs BOCPD independently on each ticker's return series and adds
+        features: bocpd_cp_prob, bocpd_erl, bocpd_erl_norm, bocpd_run_mean,
+        bocpd_run_var, bocpd_regime_id, bocpd_entropy.
+        
+        Args:
+            features: Multi-level feature DataFrame (ticker, feature).
+            returns: Weekly returns DataFrame.
+        
+        Returns:
+            Features with BOCPD columns appended for each ticker.
+        """
+        from src.regime.bocpd_detector import run_bocpd_on_series, BOCPDConfig as _BOCPDCfg
+        
+        # Use same config as the detector
+        bocpd_cfg = self.bocpd_detector.config if self.bocpd_detector else _BOCPDCfg()
+        
+        bocpd_features_list = []
+        
+        for ticker in self.tickers:
+            if ticker not in returns.columns:
+                continue
+            # Check if this ticker is in the features
+            if ticker not in features.columns.get_level_values("ticker"):
+                continue
+            
+            ticker_returns = returns[ticker].dropna()
+            if len(ticker_returns) < 10:
+                continue
+            
+            try:
+                # Run BOCPD on this ticker's returns
+                bocpd_df = run_bocpd_on_series(ticker_returns, bocpd_cfg)
+                
+                # Select features to add
+                feat_cols = ["cp_prob", "erl", "erl_norm", "run_mean", "run_var",
+                             "regime_id", "entropy"]
+                
+                for col in feat_cols:
+                    if col in bocpd_df.columns:
+                        col_name = f"bocpd_{col}"
+                        series = bocpd_df[col].reindex(features.index)
+                        # Create multi-index column matching the features format
+                        mi_col = pd.MultiIndex.from_tuples(
+                            [(ticker, col_name)], names=["ticker", "feature"]
+                        )
+                        bocpd_features_list.append(
+                            pd.DataFrame(series.values, index=features.index,
+                                         columns=mi_col)
+                        )
+            except Exception as e:
+                logger.warning(f"BOCPD feature computation failed for {ticker}: {e}")
+                continue
+        
+        if bocpd_features_list:
+            bocpd_combined = pd.concat(bocpd_features_list, axis=1)
+            # Fill NaN from warmup with forward/backward fill
+            bocpd_combined = bocpd_combined.ffill().bfill().fillna(0.0)
+            features = pd.concat([features, bocpd_combined], axis=1)
+            logger.info(
+                f"Added {len(bocpd_features_list)} BOCPD feature columns "
+                f"({len(bocpd_features_list) // max(len(self.tickers), 1)} features per ticker)"
+            )
+        
+        return features
     
     def _fit_models(
         self,
@@ -550,12 +751,14 @@ class BacktestEngineV2:
         target_train: pd.Series,
         returns_train: pd.DataFrame,
         prices_train: pd.DataFrame,
+        features_val: pd.DataFrame | None = None,
+        target_val: pd.Series | None = None,
     ) -> None:
         """
         Fit all models on training data.
         
         Different models may need different inputs:
-        - GBM/Bayesian: features -> target
+        - GBM/Bayesian: features -> target (GBM uses val data for early stopping)
         - Kalman: log-prices
         """
         for (model_name, ticker), model in models.items():
@@ -567,11 +770,23 @@ class BacktestEngineV2:
                 X = features_train[ticker_cols]
                 y = target_train[ticker] if ticker in target_train.columns else target_train
                 
-                if len(X) > 0 and len(y) > 0:
+                if X.shape[1] > 0 and len(X) > 0 and len(y) > 0:
                     # Align X and y
                     common_idx = X.index.intersection(y.dropna().index)
                     if len(common_idx) > 0:
-                        model.fit(X.loc[common_idx], y.loc[common_idx])
+                        # Prepare validation data for models that support early stopping
+                        fit_kwargs: dict = {}
+                        if features_val is not None and len(features_val) > 0:
+                            val_ticker_cols = [c for c in features_val.columns if ticker in c]
+                            X_v = features_val[val_ticker_cols]
+                            y_v = target_val[ticker] if ticker in target_val.columns else target_val
+                            val_common = X_v.index.intersection(y_v.dropna().index)
+                            if len(val_common) >= 5:
+                                fit_kwargs["X_val"] = X_v.loc[val_common]
+                                fit_kwargs["y_val"] = y_v.loc[val_common]
+                        model.fit(X.loc[common_idx], y.loc[common_idx], **fit_kwargs)
+                else:
+                    logger.debug(f"Skipping {model_name}/{ticker}: no features ({X.shape[1]} cols)")
             
             elif input_type in ("prices", "log_prices"):
                 # Kalman uses log-prices
@@ -610,7 +825,7 @@ class BacktestEngineV2:
                     ticker_cols = [c for c in features.columns if ticker in c]
                     X = features[ticker_cols]
                     
-                    if len(X) > 0:
+                    if X.shape[1] > 0 and len(X) > 0:
                         # Use predict_single for as-of prediction
                         output = model.predict_single(X)
                         predictions[model_name][ticker] = output
@@ -987,11 +1202,25 @@ class BacktestEngineV2:
         # Load processed data
         prices, returns = self.preprocessor.load_processed()
         
-        # Inject CASH asset if enabled
+        # Inject CASH asset if enabled — use time-varying T-bill yield
         if self._cash_enabled and self._cash_ticker not in returns.columns:
-            logger.info(f"Adding synthetic CASH asset with zero returns")
-            returns[self._cash_ticker] = 0.0
-            prices[self._cash_ticker] = 1.0  # Constant price
+            yield_ticker = getattr(
+                self.settings.universe, "cash_yield_ticker", "^IRX"
+            )
+            cash_returns = download_cash_yield(
+                start_date=str(returns.index.min().date()),
+                end_date=str(returns.index.max().date()),
+                yield_ticker=yield_ticker,
+                weekly_index=returns.index,
+            )
+            returns[self._cash_ticker] = cash_returns.values
+            # Build a synthetic price series from compounded cash returns
+            prices[self._cash_ticker] = (1.0 + returns[self._cash_ticker]).cumprod()
+            avg_annual = returns[self._cash_ticker].mean() * 52 * 100
+            logger.info(
+                f"CASH asset injected with time-varying T-bill yield "
+                f"(avg {avg_annual:.2f}% pa) from {yield_ticker}"
+            )
         
         # DEBUG: Log raw data range
         logger.info(f"[DEBUG] Raw data - prices: {prices.index.min()} to {prices.index.max()}, {len(prices)} rows")
@@ -1000,6 +1229,13 @@ class BacktestEngineV2:
         # Compute features and target
         features = self.feature_engine.compute_features(returns, prices)
         target = self.feature_engine.compute_target(returns, horizon=1)
+        
+        # Add BOCPD features if enabled
+        if (
+            self.bocpd_detector is not None
+            and getattr(self.regime_config, "bocpd_features_enabled", False)
+        ):
+            features = self._add_bocpd_features(features, returns)
         
         # DEBUG: Log after feature computation
         logger.info(f"[DEBUG] After features: {features.index.min()} to {features.index.max()}, {len(features)} rows")
@@ -1107,19 +1343,39 @@ class BacktestEngineV2:
                 trigger_shift_state: dict[str, Any] | None = None
                 
                 if self.regime_config.enabled:
-                    if self.hmm_detector is not None and len(returns_for_trigger) > 52:
+                    if self.consensus_detector is not None and len(returns_for_trigger) > 10:
                         try:
-                            regime_out = self.hmm_detector.detect(returns_for_trigger.mean(axis=1), reb_date)
+                            regime_out, shift_out = self.consensus_detector.detect(
+                                returns_for_trigger.mean(axis=1), reb_date
+                            )
                             trigger_regime_state = regime_out.to_dict()
-                        except Exception:
-                            pass
-                    
-                    if self.wasserstein_detector is not None and len(returns_for_trigger) > 26:
-                        try:
-                            shift_out = self.wasserstein_detector.detect(returns_for_trigger.mean(axis=1), reb_date)
                             trigger_shift_state = shift_out.to_dict()
                         except Exception:
                             pass
+                    elif self.bocpd_detector is not None and len(returns_for_trigger) > 10:
+                        try:
+                            regime_out, shift_out = self.bocpd_detector.detect(
+                                returns_for_trigger.mean(axis=1), reb_date
+                            )
+                            trigger_regime_state = regime_out.to_dict()
+                            trigger_shift_state = shift_out.to_dict()
+                        except Exception:
+                            pass
+                    else:
+                        # Legacy HMM + Wasserstein path
+                        if self.hmm_detector is not None and len(returns_for_trigger) > 52:
+                            try:
+                                regime_out = self.hmm_detector.detect(returns_for_trigger.mean(axis=1), reb_date)
+                                trigger_regime_state = regime_out.to_dict()
+                            except Exception:
+                                pass
+                        
+                        if self.wasserstein_detector is not None and len(returns_for_trigger) > 26:
+                            try:
+                                shift_out = self.wasserstein_detector.detect(returns_for_trigger.mean(axis=1), reb_date)
+                                trigger_shift_state = shift_out.to_dict()
+                            except Exception:
+                                pass
                 
                 # Check trigger
                 trigger_result = self.adaptive_controller.check_trigger(
@@ -1139,6 +1395,18 @@ class BacktestEngineV2:
                     )
                     # Still need to track portfolio returns if we have weights
                     if prev_weights is not None:
+                        # Signal decay: blend held weights toward equal-weight
+                        if getattr(self.settings.signals, "signal_decay_enabled", False):
+                            halflife = getattr(self.settings.signals, "signal_decay_halflife_weeks", 8.0)
+                            decay = np.exp(-np.log(2) / halflife)
+                            eq_w = np.ones_like(prev_weights) / len(prev_weights)
+                            prev_weights = decay * prev_weights + (1 - decay) * eq_w
+                            # Re-normalise to net-exposure target
+                            prev_weights = prev_weights / prev_weights.sum() * self.settings.constraints.net_exposure
+                            logger.debug(
+                                f"Signal decay applied at {reb_date.date()}: "
+                                f"decay={decay:.4f}, halflife={halflife}"
+                            )
                         # Compute realized return for this period
                         next_period_idx = common_idx[common_idx > reb_date]
                         if len(next_period_idx) > 0:
@@ -1178,9 +1446,10 @@ class BacktestEngineV2:
             features_decision = features.loc[decision_idx]
             prices_decision = prices.loc[decision_idx]
             
-            # Fit models on training data
+            # Fit models on training data (pass val data for early stopping)
             self._fit_models(
-                models, features_train, target_train, returns_train, prices_train
+                models, features_train, target_train, returns_train, prices_train,
+                features_val=features_val, target_val=target_val,
             )
             
             # Calibrate using validation data
@@ -1207,37 +1476,74 @@ class BacktestEngineV2:
                 # Use returns up to the rebalance date for regime detection
                 returns_for_regime = returns.loc[returns.index <= reb_date]
                 
-                # Compute regime from HMM
-                if self.hmm_detector is not None:
+                if self.consensus_detector is not None:
+                    # Consensus detector (BOCPD + HMM)
                     try:
-                        regime_output = self.hmm_detector.detect(returns_for_regime.mean(axis=1), reb_date)
-                        regime_state = regime_output.to_dict()
-                        logger.debug(
-                            f"Regime at {reb_date.date()}: {regime_output.regime_label} "
-                            f"(entropy={regime_output.regime_entropy:.2f})"
+                        regime_output, shift_output = self.consensus_detector.detect(
+                            returns_for_regime.mean(axis=1), reb_date
                         )
-                    except Exception as e:
-                        logger.warning(f"HMM detection failed at {reb_date}: {e}")
-                
-                # Compute shift from Wasserstein
-                if self.wasserstein_detector is not None:
-                    try:
-                        shift_output = self.wasserstein_detector.detect(returns_for_regime.mean(axis=1), reb_date)
+                        regime_state = regime_output.to_dict()
                         shift_state = shift_output.to_dict()
+                        logger.debug(
+                            f"Consensus at {reb_date.date()}: {regime_output.regime_label} "
+                            f"(ERL={regime_output.erl:.1f}, entropy={regime_output.regime_entropy:.2f})"
+                        )
                         if shift_output.shift_detected:
-                            # Robust z-score access: try wasserstein_z_score, then z_score, then dict
-                            z_val = getattr(shift_output, "wasserstein_z_score", None)
-                            if z_val is None:
-                                z_val = getattr(shift_output, "z_score", None)
-                            if z_val is None:
-                                z_val = shift_output.to_dict().get("wasserstein_z_score")
-                            z_str = f"{z_val:.2f}" if z_val is not None else "N/A"
                             logger.debug(
-                                f"Shift detected at {reb_date.date()}: "
-                                f"severity={shift_output.shift_severity}, z={z_str}"
+                                f"Consensus shift at {reb_date.date()}: "
+                                f"severity={shift_output.shift_severity}, cp_prob={shift_output.cp_prob:.4f}"
                             )
                     except Exception as e:
-                        logger.warning(f"Wasserstein detection failed at {reb_date}: {e}")
+                        logger.warning(f"Consensus detection failed at {reb_date}: {e}")
+                elif self.bocpd_detector is not None:
+                    # BOCPD detector (produces both regime + shift)
+                    try:
+                        regime_output, shift_output = self.bocpd_detector.detect(
+                            returns_for_regime.mean(axis=1), reb_date
+                        )
+                        regime_state = regime_output.to_dict()
+                        shift_state = shift_output.to_dict()
+                        logger.debug(
+                            f"BOCPD at {reb_date.date()}: {regime_output.regime_label} "
+                            f"(ERL={regime_output.erl:.1f}, entropy={regime_output.regime_entropy:.2f})"
+                        )
+                        if shift_output.shift_detected:
+                            logger.debug(
+                                f"BOCPD shift at {reb_date.date()}: "
+                                f"severity={shift_output.shift_severity}, cp_prob={shift_output.cp_prob:.4f}"
+                            )
+                    except Exception as e:
+                        logger.warning(f"BOCPD detection failed at {reb_date}: {e}")
+                else:
+                    # Legacy path: HMM + Wasserstein
+                    if self.hmm_detector is not None:
+                        try:
+                            regime_output = self.hmm_detector.detect(returns_for_regime.mean(axis=1), reb_date)
+                            regime_state = regime_output.to_dict()
+                            logger.debug(
+                                f"Regime at {reb_date.date()}: {regime_output.regime_label} "
+                                f"(entropy={regime_output.regime_entropy:.2f})"
+                            )
+                        except Exception as e:
+                            logger.warning(f"HMM detection failed at {reb_date}: {e}")
+                    
+                    if self.wasserstein_detector is not None:
+                        try:
+                            shift_output = self.wasserstein_detector.detect(returns_for_regime.mean(axis=1), reb_date)
+                            shift_state = shift_output.to_dict()
+                            if shift_output.shift_detected:
+                                z_val = getattr(shift_output, "wasserstein_z_score", None)
+                                if z_val is None:
+                                    z_val = getattr(shift_output, "z_score", None)
+                                if z_val is None:
+                                    z_val = shift_output.to_dict().get("wasserstein_z_score")
+                                z_str = f"{z_val:.2f}" if z_val is not None else "N/A"
+                                logger.debug(
+                                    f"Shift detected at {reb_date.date()}: "
+                                    f"severity={shift_output.shift_severity}, z={z_str}"
+                                )
+                        except Exception as e:
+                            logger.warning(f"Wasserstein detection failed at {reb_date}: {e}")
             
             # Aggregate across models (with regime adjustments if enabled)
             if self.regime_aggregator is not None and (regime_state is not None or shift_state is not None):
@@ -1249,13 +1555,81 @@ class BacktestEngineV2:
                     calibrated_predictions
                 )
             
-            # Handle CASH asset: set mu=0, sigma=small
+            # Handle CASH asset: set mu to current week's T-bill yield, sigma=small
             if self._cash_enabled and self._cash_ticker in self.tickers:
-                mu_by_asset[self._cash_ticker] = 0.0
+                # Use the actual T-bill weekly return for this date as the expected return
+                if self._cash_ticker in returns.columns and reb_date in returns.index:
+                    cash_mu = float(returns.loc[reb_date, self._cash_ticker])
+                else:
+                    cash_mu = 0.0
+                mu_by_asset[self._cash_ticker] = cash_mu
                 sigma_by_asset[self._cash_ticker] = 1e-6
                 agg_weights[self._cash_ticker] = {}
             all_aggregator_weights.append(agg_weights)
             
+            # Cross-sectional z-score normalization of expected returns
+            if getattr(self.settings.signals, "cross_sectional_zscore", False):
+                non_cash_tickers = [t for t in mu_by_asset if t != self._cash_ticker]
+                if len(non_cash_tickers) >= 2:
+                    raw_vals = np.array([mu_by_asset[t] for t in non_cash_tickers])
+                    mu_mean = raw_vals.mean()
+                    mu_std = raw_vals.std()
+                    if mu_std > 1e-10:
+                        z_vals = (raw_vals - mu_mean) / mu_std
+                        if getattr(self.settings.signals, "zscore_preserve_scale", True):
+                            # Rescale z-scores so mean-absolute matches original
+                            original_scale = np.abs(raw_vals).mean()
+                            z_scale = np.abs(z_vals).mean()
+                            if z_scale > 1e-10:
+                                z_vals = z_vals * (original_scale / z_scale)
+                        for i, t in enumerate(non_cash_tickers):
+                            mu_by_asset[t] = float(z_vals[i])
+                        logger.debug(
+                            f"Cross-sectional z-score applied: "
+                            f"mu_std={mu_std:.6f}, tickers={non_cash_tickers}"
+                        )
+            
+            # Asset screening: drop low-conviction assets before optimization
+            screened_tickers: list[str] = []
+            if getattr(self.settings.signals, "asset_screen_enabled", False):
+                screen_method = getattr(self.settings.signals, "asset_screen_method", "below_median")
+                min_keep = getattr(self.settings.signals, "asset_screen_min_assets", 4)
+                non_cash = [t for t in mu_by_asset if t != self._cash_ticker]
+                mu_vals = {t: mu_by_asset[t] for t in non_cash}
+
+                if screen_method == "below_median":
+                    median_mu = float(np.median([mu_vals[t] for t in non_cash]))
+                    candidates = [t for t in non_cash if mu_vals[t] < median_mu]
+                elif screen_method == "below_cash":
+                    cash_mu = mu_by_asset.get(self._cash_ticker, 0.0)
+                    candidates = [t for t in non_cash if mu_vals[t] < cash_mu]
+                elif screen_method == "bottom_k":
+                    bottom_k = getattr(self.settings.signals, "asset_screen_bottom_k", 3)
+                    ranked = sorted(non_cash, key=lambda t: mu_vals[t])
+                    candidates = ranked[:bottom_k]
+                else:
+                    candidates = []
+
+                # Ensure we keep at least min_keep non-cash assets
+                n_kept = len(non_cash) - len(candidates)
+                if n_kept < min_keep:
+                    # Keep the best min_keep assets, drop the rest
+                    ranked_desc = sorted(non_cash, key=lambda t: mu_vals[t], reverse=True)
+                    keep_set = set(ranked_desc[:min_keep])
+                    candidates = [t for t in non_cash if t not in keep_set]
+
+                # Screen out: set mu to large negative so optimizer avoids them
+                for t in candidates:
+                    mu_by_asset[t] = -1.0  # Strong penalty
+                    screened_tickers.append(t)
+
+                if screened_tickers:
+                    kept = [t for t in non_cash if t not in screened_tickers]
+                    logger.info(
+                        f"Asset screen ({screen_method}): dropped {screened_tickers}, "
+                        f"kept {kept}"
+                    )
+
             # Compute exposure gating if enabled
             confidence_score = 0.0
             exposure_scale = 1.0
@@ -1304,12 +1678,98 @@ class BacktestEngineV2:
                 Sigma[:, cash_idx] = 0.0
                 Sigma[cash_idx, cash_idx] = 1e-10  # Near-zero but positive
             
-            # Optimize
+            # ── Run agents BEFORE optimization to get constraint overrides ──
+            agent_output = None
+            agent_outputs_dict: dict[str, Any] | None = None
+            agent_constraint_overrides: list | None = None
+            
+            if self.agent_orchestrator is not None:
+                try:
+                    # Build calibrated forecasts (mu, sigma) tuples
+                    calibrated_forecasts = {
+                        asset: (mu_by_asset[asset], sigma_by_asset[asset])
+                        for asset in self.tickers
+                    }
+                    
+                    # Build prev_weights_dict for agent context
+                    agent_prev_weights_dict = (
+                        dict(zip(self.tickers, prev_weights))
+                        if prev_weights is not None
+                        else {t: 0.0 for t in self.tickers}
+                    )
+                    
+                    agent_context = create_agent_context(
+                        date=reb_date,
+                        tickers=self.tickers,
+                        returns_history=returns_up_to_date,
+                        prices_history=prices.loc[prices.index <= reb_date],
+                        calibrated_forecasts=calibrated_forecasts,
+                        prev_weights=agent_prev_weights_dict,
+                        covariance=Sigma,
+                        current_constraints=self.settings.constraints.model_dump(),
+                    )
+                    agent_output = self.agent_orchestrator.run(agent_context)
+                    agent_outputs_dict = agent_output.to_dict()
+                    agent_constraint_overrides = agent_output.constraint_overrides
+                    logger.debug(
+                        f"Agents ran (pre-optimize): regime={agent_output.regime_label}, "
+                        f"overrides={len(agent_output.constraint_overrides)}, "
+                        f"summary={agent_output.summary[:80]}..."
+                    )
+                except Exception as e:
+                    logger.warning(f"Agent orchestrator failed at {reb_date}: {e}")
+                    if self.agents_config.fail_on_error:
+                        raise
+            
+            # Run LLM orchestrator (optional, after rule-based agents)
+            llm_orchestrator_result = None
+            if self.llm_orchestrator is not None:
+                try:
+                    # Build context if not already built by rule-based agents
+                    if agent_output is None:
+                        calibrated_forecasts = {
+                            asset: (mu_by_asset[asset], sigma_by_asset[asset])
+                            for asset in self.tickers
+                        }
+                        agent_prev_weights_dict = (
+                            dict(zip(self.tickers, prev_weights))
+                            if prev_weights is not None
+                            else {t: 0.0 for t in self.tickers}
+                        )
+                        agent_context = create_agent_context(
+                            date=reb_date,
+                            tickers=self.tickers,
+                            returns_history=returns_up_to_date,
+                            prices_history=prices.loc[prices.index <= reb_date],
+                            calibrated_forecasts=calibrated_forecasts,
+                            prev_weights=agent_prev_weights_dict,
+                            covariance=Sigma,
+                            current_constraints=self.settings.constraints.model_dump(),
+                        )
+                    
+                    llm_result = self.llm_orchestrator.run(
+                        context=agent_context,
+                        new_weights=agent_prev_weights_dict if 'agent_prev_weights_dict' in locals() else None,
+                    )
+                    llm_orchestrator_result = llm_result
+                    if agent_outputs_dict is None:
+                        agent_outputs_dict = {}
+                    agent_outputs_dict["llm_orchestrator"] = {
+                        "success": llm_result.success,
+                        "executive_summary": llm_result.executive_summary,
+                        "action_items": llm_result.action_items,
+                    }
+                    logger.debug(f"LLM orchestrator ran: success={llm_result.success}")
+                except Exception as e:
+                    logger.warning(f"LLM orchestrator failed at {reb_date}: {e}")
+            
+            # Optimize (with agent constraint overrides if available)
             opt_result = self.optimizer.optimize(
                 signals=signals,
                 Sigma=Sigma,
                 prev_weights=prev_weights,
                 scenario_returns=scenario_returns,
+                constraint_overrides=agent_constraint_overrides,
             )
             
             new_weights = opt_result.to_array(self.tickers)
@@ -1411,6 +1871,15 @@ class BacktestEngineV2:
                 sharpe_next_date = next_date
                 next_returns = returns.loc[next_date]
                 portfolio_ret = float(np.sum(new_weights * next_returns.values))
+                
+                # Deduct realized transaction costs from returns (honest reporting)
+                turnover_for_tc = float(
+                    np.sum(np.abs(new_weights - (prev_weights if prev_weights is not None else np.zeros_like(new_weights))))
+                )
+                slippage_bps = getattr(self.settings.optimizer, "realized_slippage_bps", 0.0)
+                tc_deduction = (slippage_bps / 10_000.0) * turnover_for_tc
+                portfolio_ret -= tc_deduction
+                
                 portfolio_returns.append(portfolio_ret)
                 return_dates.append(next_date)
                 realized_return = portfolio_ret
@@ -1565,47 +2034,13 @@ class BacktestEngineV2:
                     repair_reason=None,
                 )
                 
-                # Run agents if enabled (advisory only)
-                agent_outputs_dict: dict[str, Any] | None = None
-                if self.agent_orchestrator is not None:
-                    try:
-                        # Build calibrated forecasts (mu, sigma) tuples
-                        calibrated_forecasts = {
-                            asset: (mu_by_asset[asset], sigma_by_asset[asset])
-                            for asset in self.tickers
-                        }
-                        
-                        # Build prev_weights_dict for agent context
-                        agent_prev_weights_dict = (
-                            dict(zip(self.tickers, prev_weights))
-                            if prev_weights is not None
-                            else {t: 0.0 for t in self.tickers}
-                        )
-                        
-                        agent_context = create_agent_context(
-                            date=reb_date,
-                            tickers=self.tickers,
-                            returns_history=returns_up_to_date,
-                            prices_history=prices.loc[prices.index <= reb_date],
-                            raw_forecasts=raw_forecasts_dict,
-                            calibrated_forecasts=calibrated_forecasts,
-                            calibration_factors=calibration_factors_dict,
-                            prev_weights=agent_prev_weights_dict,
-                            covariance=Sigma,
-                            stress_results={
-                                "passed": stress_passed,
-                                "worst_scenario": stress_result.worst_scenario,
-                                "worst_return": stress_result.worst_return,
-                            },
-                            current_constraints=self.settings.constraints.model_dump(),
-                        )
-                        agent_output = self.agent_orchestrator.run(agent_context)
-                        agent_outputs_dict = agent_output.to_dict()
-                        logger.debug(f"Agents ran: regime={agent_output.regime_label}, summary={agent_output.summary[:80]}...")
-                    except Exception as e:
-                        logger.warning(f"Agent orchestrator failed at {reb_date}: {e}")
-                        if self.agents_config.fail_on_error:
-                            raise
+                # Enrich agent_outputs_dict with stress results (agents ran pre-optimize)
+                if agent_output is not None and agent_outputs_dict is not None:
+                    agent_outputs_dict["stress_results_post"] = {
+                        "passed": stress_passed,
+                        "worst_scenario": stress_result.worst_scenario,
+                        "worst_return": stress_result.worst_return,
+                    }
                 
                 # Prices snapshot
                 prices_snapshot = prices.loc[reb_date].to_dict()
@@ -1638,6 +2073,24 @@ class BacktestEngineV2:
                     confidence_scores_by_asset=confidence_scores_by_asset,
                 )
                 decision_trace_records.append(trace_record)
+            
+            # Auto-ingest agent feedback into decision store
+            if self.decision_store is not None and agent_outputs_dict is not None:
+                try:
+                    weights_dict_for_store = dict(zip(self.tickers, new_weights))
+                    regime_label = agent_outputs_dict.get("regime_label", "unknown") if agent_outputs_dict else "unknown"
+                    applied_ov = opt_result.diagnostics.get("constraint_overrides_applied", []) if opt_result else []
+                    self.decision_store.add_agent_feedback(
+                        date=reb_date,
+                        tickers=self.tickers,
+                        weights=weights_dict_for_store,
+                        regime=str(regime_label),
+                        agent_outputs=agent_outputs_dict,
+                        realized_return=realized_return,
+                        constraint_overrides_applied=applied_ov,
+                    )
+                except Exception as e:
+                    logger.debug(f"Decision store feedback ingestion failed: {e}")
             
             # Record rebalance in adaptive controller (for cooldown tracking)
             if self.adaptive_controller is not None:

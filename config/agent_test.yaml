@@ -1,0 +1,240 @@
+# Agent test configuration - tuned.yaml with LLM agents enabled
+# Purpose: Short test run to exercise the full agent pipeline
+#
+# Uses a small universe and short date range for speed.
+# Enables LLM agents (OpenAI GPT-4o-mini) to run during backtest.
+
+# =============================================================================
+# UNIVERSE (small for speed)
+# =============================================================================
+universe:
+  tickers:
+    - SPY
+    - TLT
+    - GLD
+  reference_asset: SPY
+  include_cash: true
+  cash_yield_ticker: "^IRX"
+
+# =============================================================================
+# DATA
+# =============================================================================
+data:
+  source: yfinance
+  start_date: "2005-01-01"
+  end_date: null
+  frequency: weekly
+  raw_dir: data/raw
+  processed_dir: data/processed
+
+# =============================================================================
+# FEATURES
+# =============================================================================
+features:
+  set: kalman_plus
+  return_lags: [1, 2, 4, 8, 12]
+  volatility_windows: [4, 12, 26, 52]
+  momentum_windows: [4, 12, 26]
+  cross_asset:
+    enabled: true
+    pairs:
+      - [SPY, TLT]
+      - [SPY, GLD]
+  drawdown:
+    enabled: true
+    windows: [12, 26, 52]
+  macro:
+    enabled: true
+    vix_proxy_enabled: true
+
+# =============================================================================
+# MODELS
+# =============================================================================
+models:
+  enabled_models:
+    - gbm
+    - kalman
+  
+  aggregation_method: precision_weighted
+  kalman_weight_boost: 1.3
+  
+  gbm:
+    n_estimators: 150
+    max_depth: 4
+    learning_rate: 0.05
+    min_child_weight: 3
+    subsample: 0.8
+    colsample_bytree: 0.8
+    gamma: 0.1
+    reg_alpha: 0.05
+    reg_lambda: 1.0
+  
+  kalman:
+    process_noise: 0.001
+    measurement_noise: 0.01
+    initial_state_covariance: 1.0
+    velocity_damping: 0.98
+    dynamic_noise: true
+    trend_following_mode: true
+
+# =============================================================================
+# CONSTRAINTS
+# =============================================================================
+constraints:
+  gross_leverage_max: 1.5
+  volatility_target_annual: 0.09
+  turnover_max: 0.25
+  weight_min: -0.30
+  weight_max: 0.55
+  scenario_floor: -0.08
+  cvar_max: -0.05
+  cvar_confidence: 0.95
+  n_cvar_scenarios: 500
+  use_robust_cov: true
+  robust_cov_method: ledoit_wolf
+  solver: ECOS
+  fallback_solver: SCS
+  fallback_to_prev: true
+
+# =============================================================================
+# STRESS TESTING
+# =============================================================================
+stress:
+  enabled: true
+  scenarios:
+    crash:
+      description: "Equity crash -30%, rates drop, gold rallies"
+      shocks:
+        SPY: -0.30
+        TLT: 0.10
+        GLD: 0.15
+    rate_spike:
+      description: "Rate shock: bonds crash -15%, equities -10%"
+      shocks:
+        SPY: -0.10
+        TLT: -0.15
+        GLD: 0.05
+    stagflation:
+      description: "Stagflation: equities -15%, bonds -5%, gold +10%"
+      shocks:
+        SPY: -0.15
+        TLT: -0.05
+        GLD: 0.10
+  
+  floor: -0.08
+  repair_method: scale
+
+# =============================================================================
+# REGIME DETECTION
+# =============================================================================
+regime:
+  enabled: true
+  bocpd_enabled: true
+  bocpd_hazard: 100
+  bocpd_cp_shift_moderate: 0.25
+  bocpd_cp_shift_severe: 0.50
+  bocpd_max_run_length: 200
+  bocpd_features_enabled: false
+  
+  risk_on_vol_scale: 1.0
+  sideways_vol_scale: 0.95
+  risk_off_vol_scale: 0.75
+  stress_vol_scale: 0.55
+  high_entropy_shrinkage: 1.2
+
+# =============================================================================
+# EXPOSURE GATING
+# =============================================================================
+exposure_gating:
+  enabled: true
+  low_threshold: 0.20
+  high_threshold: 0.55
+  min_exposure: 0.55
+
+# =============================================================================
+# ADAPTIVE REBALANCING
+# =============================================================================
+adaptive_rebalance:
+  enabled: true
+  max_interval_weeks: 2
+  min_interval_weeks: 1
+  regime_change_enabled: false
+  structural_break_enabled: false
+  trend_detection_enabled: true
+  trend_short_window: 4
+  trend_long_window: 12
+  trend_reversal_threshold: 0.65
+  volatility_trigger_enabled: true
+  volatility_spike_threshold: 1.5
+  volatility_lookback: 26
+  drawdown_trigger_enabled: true
+  drawdown_threshold: -0.065
+  drawdown_lookback: 26
+  drift_trigger_enabled: true
+  drift_threshold: 0.10
+  crisis_exposure_min: 0.45
+  trend_exposure_boost: 1.08
+  neutral_exposure: 1.0
+
+# =============================================================================
+# EVALUATION
+# =============================================================================
+evaluation:
+  train_ratio: 0.60
+  val_ratio: 0.20
+  test_ratio: 0.20
+  min_train_periods: 52
+  min_val_periods: 26
+  min_test_periods: 26
+  window_type: rolling
+  rolling_window_weeks: 156
+  rebalance_day: friday
+  retrain_frequency: 4
+  random_seed: 42
+  
+  split:
+    train_window_weeks: 156
+    val_window_weeks: 26
+    warmup_weeks: 52
+    rebalance_frequency: W-FRI
+  
+  calibration:
+    enabled: true
+    sigma_floor: 0.001
+    sigma_cap: 0.10
+    method: rms_match
+  
+  # -----------------------------------------------------------------
+  # AGENTS — Enable both rule-based AND LLM agents
+  # -----------------------------------------------------------------
+  agents:
+    enabled: true                     # Rule-based agents (regime, constraint advisor, model weighting)
+    enable_llm_agents: true           # LLM-powered multi-agent orchestrator
+    llm_provider: openai              # GPT-4o-mini (cheap, fast)
+    enable_strategy_tuning: false     # Skip strategy tuning for test speed
+
+# =============================================================================
+# RAG
+# =============================================================================
+rag:
+  enabled: true
+  enable_books: true
+  enable_decisions: true
+  books_index_dir: "C:\\Users\\Andrew\\projects\\agentic_ai_trader\\db\\vectorstore"
+  decision_store_dir: "data/rag/decisions"
+  decision_collection_name: "decision_traces"
+  embed_model: "text-embedding-3-large"
+  embed_dimensions: 1536
+  books_top_k: 4
+  decisions_top_k: 3
+  score_threshold: 0.25
+  book_categories: null
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+logging:
+  level: INFO
+  log_to_file: true
+  log_dir: logs
+  run_dir: runs

@@ -608,6 +608,17 @@ def backtest_v2(
     click.echo("\n" + result.summary())
     click.echo(f"\n✅ Backtest V2 complete in {elapsed:.1f}s")
     click.echo(f"   Artifacts saved to: {artifact_logger.run_dir}")
+    
+    # Ingest decision traces into RAG store (if enabled)
+    if settings.rag.enabled and settings.rag.enable_decisions and result.decision_trace_records:
+        try:
+            from src.rag.ingest import ingest_backtest_traces
+            rag_config = settings.rag.to_rag_config()
+            n = ingest_backtest_traces(result, config=rag_config)
+            click.echo(f"   📚 RAG: ingested {n} decision traces")
+        except Exception as e:
+            logger.warning(f"RAG ingestion failed (non-fatal): {e}")
+            click.echo(f"   ⚠️  RAG ingestion failed: {e}")
 
 
 # =============================================================================
@@ -772,7 +783,7 @@ def generate_tearsheet_cmd(run_dir: str, no_png: bool) -> None:
     "--universe",
     "-u",
     type=str,
-    default="SPY,QQQ,GLD,TLT,IEF",
+    default="SPY,QQQ,VEA,EEM,IWM,GLD,DBC,TLT,IEF,TIP",
     help="Comma-separated list of tickers",
 )
 @click.option(
@@ -1240,38 +1251,46 @@ def paper() -> None:
     is_flag=True,
     help="Run even if market is closed",
 )
-def run(config: str, capital: float, provider: str, force: bool) -> None:
+@click.option(
+    "--llm",
+    is_flag=True,
+    help="Enable LLM-enhanced portfolio (requires API keys)",
+)
+def run(config: str, capital: float, provider: str, force: bool, llm: bool) -> None:
     """
-    Run daily paper trading update.
+    Run paper trading update.
     
-    Updates both model-only and LLM-enhanced portfolios,
-    plus benchmarks. Designed to run once daily at market open.
+    Uses the full BacktestEngineV2 pipeline (K+G ensemble, BOCPD regime
+    detection) for the model portfolio, plus benchmarks for comparison.
+    Optionally runs an LLM-enhanced portfolio with --llm.
     
     Example:
         python -m src.main paper run
         python -m src.main paper run --force  # Run on weekends
+        python -m src.main paper run --llm    # Include LLM portfolio
     """
     from src.paper_trading import PaperTradingEngine
     
-    click.echo("📈 PAPER TRADING UPDATE")
+    click.echo("PAPER TRADING UPDATE")
     click.echo("=" * 60)
-    
-    engine = PaperTradingEngine(
-        tickers=[],  # Will be loaded from config
-        initial_capital=capital,
-        config_path=config,
-        llm_provider=provider,
-    )
     
     # Load tickers from config
     from src.config import load_config
     cfg = load_config(config)
-    engine.tickers = cfg.universe.tickers
+    tickers = cfg.universe.tickers
     
-    click.echo(f"📁 Config: {config}")
-    click.echo(f"💰 Initial Capital: ${capital:,.2f}")
-    click.echo(f"📊 Tickers: {', '.join(engine.tickers)}")
-    click.echo(f"🤖 LLM Provider: {provider}")
+    engine = PaperTradingEngine(
+        tickers=tickers,
+        initial_capital=capital,
+        config_path=config,
+        llm_provider=provider,
+        enable_llm=llm,
+    )
+    
+    click.echo(f"Config: {config}")
+    click.echo(f"Initial Capital: ${capital:,.2f}")
+    click.echo(f"Tickers: {', '.join(tickers)}")
+    click.echo(f"LLM: {'ON' if llm else 'OFF'}")
     click.echo("")
     
     session = engine.run_daily_update(force=force)
@@ -1279,12 +1298,12 @@ def run(config: str, capital: float, provider: str, force: bool) -> None:
     if session.market_open or force:
         click.echo("")
         click.echo("=" * 60)
-        click.echo("📊 RESULTS")
+        click.echo("RESULTS")
         click.echo("=" * 60)
         
         if session.model_value > 0:
             model_ret = (session.model_value / capital - 1) * 100
-            click.echo(f"Model-Only:   ${session.model_value:>12,.2f} ({model_ret:+.2f}%)")
+            click.echo(f"Model (V2):   ${session.model_value:>12,.2f} ({model_ret:+.2f}%)")
         
         if session.llm_value > 0:
             llm_ret = (session.llm_value / capital - 1) * 100
@@ -1297,9 +1316,9 @@ def run(config: str, capital: float, provider: str, force: bool) -> None:
             click.echo(f"  {name:14}: ${value:>12,.2f} ({ret:+.2f}%)")
         
         click.echo("")
-        click.echo("✅ Paper trading update complete!")
+        click.echo("Paper trading update complete!")
     else:
-        click.echo("⏸️  Market closed - no trading today")
+        click.echo("Market closed - no trading today")
 
 
 @paper.command()
@@ -1322,7 +1341,7 @@ def status(config: str) -> None:
     
     state_dir = Path("data/paper_trading")
     
-    click.echo("📊 PAPER TRADING STATUS")
+    click.echo("PAPER TRADING STATUS")
     click.echo("=" * 60)
     
     # Model portfolio
@@ -1330,26 +1349,26 @@ def status(config: str) -> None:
     if model_path.exists():
         portfolio = Portfolio.load(model_path)
         click.echo("")
-        click.echo("🔢 MODEL-ONLY PORTFOLIO")
+        click.echo("MODEL (V2) PORTFOLIO")
         click.echo("-" * 40)
         click.echo(portfolio.summary())
     else:
-        click.echo("\n❌ Model portfolio not initialized")
+        click.echo("\nModel portfolio not initialized")
     
     # LLM portfolio
     llm_path = state_dir / "llm_portfolio.json"
     if llm_path.exists():
         portfolio = Portfolio.load(llm_path)
         click.echo("")
-        click.echo("🤖 LLM-ENHANCED PORTFOLIO")
+        click.echo("LLM-ENHANCED PORTFOLIO")
         click.echo("-" * 40)
         click.echo(portfolio.summary())
     else:
-        click.echo("\n❌ LLM portfolio not initialized")
+        click.echo("\n(LLM portfolio not initialized)")
     
     # Benchmarks
     click.echo("")
-    click.echo("📈 BENCHMARKS")
+    click.echo("BENCHMARKS")
     click.echo("-" * 40)
     
     for name in ["equal_weight", "60_40", "spy", "risk_parity", "momentum"]:
@@ -1386,7 +1405,7 @@ def history(config: str, days: int) -> None:
     
     state_dir = Path("data/paper_trading")
     
-    click.echo("📈 PAPER TRADING HISTORY")
+    click.echo("PAPER TRADING HISTORY")
     click.echo("=" * 60)
     
     portfolios = {}
@@ -1406,7 +1425,7 @@ def history(config: str, days: int) -> None:
             portfolios[f"BM:{name}"] = Portfolio.load(bench_path)
     
     if not portfolios:
-        click.echo("❌ No paper trading history found")
+        click.echo("No paper trading history found")
         click.echo("Run 'python -m src.main paper run' to start")
         return
     
@@ -1459,9 +1478,36 @@ def reset() -> None:
     
     if state_dir.exists():
         shutil.rmtree(state_dir)
-        click.echo("✅ Paper trading data reset successfully")
+        click.echo("Paper trading data reset successfully")
     else:
-        click.echo("ℹ️  No paper trading data to reset")
+        click.echo("No paper trading data to reset")
+
+
+@paper.command()
+def tracker() -> None:
+    """
+    Run performance tracker and show degradation alerts.
+
+    Analyses cumulative returns vs. benchmarks and checks for:
+    - SPY underperformance over trailing sessions
+    - Declining confidence scores
+    - Regime instability (frequent flips)
+    - Excessive drawdown
+    - Lagging ALL benchmarks simultaneously
+
+    Example:
+        python -m src.main paper tracker
+    """
+    from src.paper_trading.tracker import PerformanceTracker
+
+    t = PerformanceTracker()
+    report = t.run()
+    click.echo(report)
+
+    if t.alerts:
+        click.echo(f"\n{len(t.alerts)} alert(s) detected. Review above.")
+    else:
+        click.echo("\nAll checks passed.")
 
 
 @paper.command()
@@ -1485,7 +1531,7 @@ def report(output: str) -> None:
     state_dir = Path("data/paper_trading")
     output_path = Path(output)
     
-    click.echo("📊 Generating performance report...")
+    click.echo("Generating performance report...")
     
     portfolios = {}
     
@@ -1504,7 +1550,7 @@ def report(output: str) -> None:
             portfolios[name] = Portfolio.load(bench_path)
     
     if not portfolios:
-        click.echo("❌ No paper trading data found")
+        click.echo("No paper trading data found")
         return
     
     # Build HTML report
@@ -1567,7 +1613,7 @@ def report(output: str) -> None:
     with open(output_path, "w") as f:
         f.write("\n".join(html))
     
-    click.echo(f"✅ Report saved to: {output_path}")
+    click.echo(f"Report saved to: {output_path}")
 
 
 # =============================================================================
@@ -1596,7 +1642,8 @@ def agent() -> None:
     default="openai",
     help="LLM provider to use",
 )
-def market_context(tickers: str, provider: str) -> None:
+@click.option("--no-rag", is_flag=True, help="Disable RAG context augmentation")
+def market_context(tickers: str, provider: str, no_rag: bool) -> None:
     """
     Analyze market context and sentiment using LLM.
     
@@ -1610,6 +1657,8 @@ def market_context(tickers: str, provider: str) -> None:
     import os
     from src.agents.base import AgentContext
     from src.llm_agents import MarketContextAgent, LLMConfig
+    from src.rag.config import RAGConfig
+    from src.rag.context_builder import RAGContextBuilder
     
     ticker_list = [t.strip().upper() for t in tickers.split(",")]
     
@@ -1620,9 +1669,18 @@ def market_context(tickers: str, provider: str) -> None:
     click.echo(f"🔍 Analyzing market context for: {', '.join(ticker_list)}")
     click.echo(f"📡 Provider: {provider}")
     
+    # Create RAG builder
+    rag_builder = None
+    if not no_rag:
+        try:
+            rag_builder = RAGContextBuilder(config=RAGConfig())
+            click.echo("📚 RAG: enabled")
+        except Exception as e:
+            click.echo(f"⚠️  RAG init failed (continuing without): {e}", err=True)
+    
     # Create agent (PolygonMCPClient reads POLYGON_API_KEY from env)
     config = LLMConfig(provider=provider)  # type: ignore
-    agent = MarketContextAgent(llm_config=config)
+    agent = MarketContextAgent(llm_config=config, rag_builder=rag_builder)
     
     # Create minimal context for LLM agents
     context = AgentContext(
@@ -1680,7 +1738,8 @@ def market_context(tickers: str, provider: str) -> None:
     default="openai",
     help="LLM provider to use",
 )
-def memo(config: str, weights: str, provider: str) -> None:
+@click.option("--no-rag", is_flag=True, help="Disable RAG context augmentation")
+def memo(config: str, weights: str, provider: str, no_rag: bool) -> None:
     """
     Generate investment memo explaining portfolio decisions.
     
@@ -1693,6 +1752,8 @@ def memo(config: str, weights: str, provider: str) -> None:
     import json
     from src.agents.base import AgentContext
     from src.llm_agents import PortfolioReasoningAgent, LLMConfig
+    from src.rag.config import RAGConfig
+    from src.rag.context_builder import RAGContextBuilder
     
     try:
         weight_dict = json.loads(weights)
@@ -1706,9 +1767,18 @@ def memo(config: str, weights: str, provider: str) -> None:
     click.echo(f"📊 Weights: {weight_dict}")
     click.echo(f"📡 Provider: {provider}")
     
+    # Create RAG builder
+    rag_builder = None
+    if not no_rag:
+        try:
+            rag_builder = RAGContextBuilder(config=RAGConfig())
+            click.echo("📚 RAG: enabled")
+        except Exception as e:
+            click.echo(f"⚠️  RAG init failed (continuing without): {e}", err=True)
+    
     # Create agent
     llm_config = LLMConfig(provider=provider)  # type: ignore
-    agent = PortfolioReasoningAgent(llm_config=llm_config)
+    agent = PortfolioReasoningAgent(llm_config=llm_config, rag_builder=rag_builder)
     
     # Create minimal context for LLM agents
     context = AgentContext(
@@ -1765,7 +1835,8 @@ def memo(config: str, weights: str, provider: str) -> None:
     is_flag=True,
     help="Enable strategy tuning agent",
 )
-def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool) -> None:
+@click.option("--no-rag", is_flag=True, help="Disable RAG context augmentation")
+def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool, no_rag: bool) -> None:
     """
     Run full multi-agent analysis on portfolio.
     
@@ -1783,6 +1854,7 @@ def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool) -> N
     import os
     import json
     from src.llm_agents import create_orchestrator
+    from src.rag.config import RAGConfig
     
     ticker_list = [t.strip().upper() for t in tickers.split(",")]
     
@@ -1792,12 +1864,16 @@ def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool) -> N
         click.echo(f"❌ Invalid JSON for weights: {e}", err=True)
         return
     
+    # Prepare RAG config
+    rag_config = RAGConfig(enabled=False) if no_rag else RAGConfig()
+    
     click.echo("🤖 MULTI-AGENT PORTFOLIO ANALYSIS")
     click.echo("=" * 60)
     click.echo(f"📊 Tickers: {', '.join(ticker_list)}")
     click.echo(f"📈 Weights: {weight_dict}")
     click.echo(f"📡 Provider: {provider}")
     click.echo(f"🔧 Strategy Tuning: {'Enabled' if enable_tuning else 'Disabled'}")
+    click.echo(f"📚 RAG: {'Disabled' if no_rag else 'Enabled'}")
     
     # Create orchestrator
     polygon_key = os.environ.get("POLYGON_API_KEY")
@@ -1808,6 +1884,7 @@ def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool) -> N
         polygon_api_key=polygon_key,
         enable_strategy_tuning=enable_tuning,
         provider=provider,
+        rag_config=rag_config,
     )
     
     # Run analysis
@@ -1881,7 +1958,8 @@ def analyze(tickers: str, weights: str, provider: str, enable_tuning: bool) -> N
     default="openai",
     help="LLM provider to use",
 )
-def suggest(config: str, sharpe: float | None, max_dd: float | None, provider: str) -> None:
+@click.option("--no-rag", is_flag=True, help="Disable RAG context augmentation")
+def suggest(config: str, sharpe: float | None, max_dd: float | None, provider: str, no_rag: bool) -> None:
     """
     Get strategy improvement suggestions from LLM.
     
@@ -1894,6 +1972,8 @@ def suggest(config: str, sharpe: float | None, max_dd: float | None, provider: s
     import yaml
     from src.agents.base import AgentContext
     from src.llm_agents import StrategyTuningAgent, LLMConfig
+    from src.rag.config import RAGConfig
+    from src.rag.context_builder import RAGContextBuilder
     
     # Load current config
     with open(config) as f:
@@ -1912,9 +1992,18 @@ def suggest(config: str, sharpe: float | None, max_dd: float | None, provider: s
         backtest_results["max_drawdown"] = max_dd
         click.echo(f"📉 Max Drawdown: {max_dd:.1%}")
     
+    # Create RAG builder
+    rag_builder = None
+    if not no_rag:
+        try:
+            rag_builder = RAGContextBuilder(config=RAGConfig())
+            click.echo("📚 RAG: enabled")
+        except Exception as e:
+            click.echo(f"⚠️  RAG init failed (continuing without): {e}", err=True)
+    
     # Create agent
     llm_config = LLMConfig(provider=provider)  # type: ignore
-    agent = StrategyTuningAgent(llm_config=llm_config)
+    agent = StrategyTuningAgent(llm_config=llm_config, rag_builder=rag_builder)
     
     # Create minimal context for LLM agents
     context = AgentContext(
@@ -1951,6 +2040,127 @@ def suggest(config: str, sharpe: float | None, max_dd: float | None, provider: s
         click.echo(f"\n✅ Confidence: {result.confidence:.0%}")
     else:
         click.echo(f"\n❌ Analysis failed: {result.rationale}", err=True)
+
+
+# =============================================================================
+# RAG Commands
+# =============================================================================
+
+
+@cli.group()
+def rag() -> None:
+    """RAG (Retrieval-Augmented Generation) commands."""
+    pass
+
+
+@rag.command()
+def status() -> None:
+    """
+    Show RAG system status: books vectorstore and decision store.
+    
+    Example:
+        python -m src.main rag status
+    """
+    from src.rag.config import RAGConfig
+    from src.rag.retriever import RAGRetriever
+
+    cfg = RAGConfig()
+
+    click.echo("[BOOKS] RAG SYSTEM STATUS")
+    click.echo("=" * 60)
+
+    # Books vectorstore
+    books_path = Path(cfg.books_index_dir)
+    click.echo(f"\n[BOOK] Books Vectorstore:")
+    click.echo(f"   Path: {books_path}")
+    if books_path.exists():
+        files = list(books_path.iterdir())
+        total_mb = sum(f.stat().st_size for f in files if f.is_file()) / (1024 * 1024)
+        click.echo(f"   Status: [OK] Found ({total_mb:.1f} MB, {len(files)} files)")
+    else:
+        click.echo(f"   Status: [X] Not found")
+
+    # Decision store
+    decisions_path = Path(cfg.decision_store_dir)
+    click.echo(f"\n[MEMO] Decision Store:")
+    click.echo(f"   Path: {decisions_path}")
+    if decisions_path.exists():
+        click.echo(f"   Status: [OK] Exists")
+        try:
+            retriever = RAGRetriever(config=cfg)
+            store = retriever.decision_store
+            count = store.count()
+            click.echo(f"   Documents: {count}")
+            if count > 0:
+                recent = store.get_recent(3)
+                click.echo(f"   Recent entries:")
+                for doc in recent:
+                    meta = doc.get("metadata", {})
+                    click.echo(f"     * [{meta.get('type', '?')}] {meta.get('date', '?')}: {doc.get('document', '')[:80]}...")
+        except Exception as e:
+            click.echo(f"   [WARN] Could not read store: {e}")
+    else:
+        click.echo(f"   Status: [EMPTY] Not yet created (will be created on first write)")
+
+    click.echo(f"\n[CFG] Embedding Model: {cfg.embed_model} ({cfg.embed_dimensions}d)")
+    click.echo(f"   Books top_k: {cfg.books_top_k} | Decisions top_k: {cfg.decisions_top_k}")
+    click.echo(f"   Score threshold: {cfg.score_threshold}")
+    click.echo(f"   Master switch: {'[OK] ON' if cfg.enabled else '[X] OFF'}")
+
+
+@rag.command()
+@click.argument("query")
+@click.option("--top-k", "-k", type=int, default=5, help="Number of results")
+@click.option("--category", "-c", type=str, default=None, help="Book category filter")
+@click.option("--books-only", is_flag=True, help="Search books only")
+@click.option("--decisions-only", is_flag=True, help="Search decisions only")
+def search(query: str, top_k: int, category: str | None, books_only: bool, decisions_only: bool) -> None:
+    """
+    Search the RAG stores interactively.
+    
+    Example:
+        python -m src.main rag search "risk parity portfolio construction"
+        python -m src.main rag search "CVaR optimization" --category risk_management
+    """
+    from src.rag.config import RAGConfig
+    from src.rag.retriever import RAGRetriever
+
+    cfg = RAGConfig()
+    if books_only:
+        cfg.enable_decisions = False
+    if decisions_only:
+        cfg.enable_books = False
+
+    retriever = RAGRetriever(config=cfg)
+
+    click.echo(f"[SEARCH] Searching: \"{query}\"")
+    if category:
+        click.echo(f"   Category: {category}")
+    click.echo()
+
+    categories = [category] if category else None
+    results = retriever.search(
+        query=query,
+        books_top_k=top_k,
+        decisions_top_k=top_k,
+        category_filter=categories,
+    )
+
+    if not results:
+        click.echo("No results found.")
+        return
+
+    for i, r in enumerate(results, 1):
+        click.echo(f"{'-' * 60}")
+        click.echo(f"#{i} [{r.source}] score={r.score:.3f}")
+        if r.metadata:
+            meta_str = ", ".join(f"{k}={v}" for k, v in r.metadata.items() if k != "text")
+            click.echo(f"   {meta_str}")
+        # Show first 500 chars
+        text = r.text[:500]
+        if len(r.text) > 500:
+            text += "..."
+        click.echo(f"   {text}\n")
 
 
 # =============================================================================

@@ -12,6 +12,7 @@ Uses cheap LLM models (GPT-4o-mini, Claude Haiku) for cost efficiency.
 
 from src.llm_agents.client import LLMClient, LLMConfig
 from src.llm_agents.base import LLMAgent, LLMAgentResult
+from src.llm_agents.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitState
 from src.llm_agents.polygon_tools import PolygonMCPClient, create_polygon_tools
 from src.llm_agents.market_context_agent import MarketContextAgent
 from src.llm_agents.portfolio_reasoning_agent import PortfolioReasoningAgent, PortfolioMemoGenerator
@@ -25,6 +26,10 @@ __all__ = [
     "LLMConfig",
     "LLMAgent",
     "LLMAgentResult",
+    # Circuit Breaker
+    "CircuitBreaker",
+    "CircuitBreakerConfig",
+    "CircuitState",
     # Polygon Integration
     "PolygonMCPClient",
     "create_polygon_tools",

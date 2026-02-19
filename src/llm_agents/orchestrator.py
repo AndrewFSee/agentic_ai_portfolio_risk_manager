@@ -19,6 +19,8 @@ from src.llm_agents.market_context_agent import MarketContextAgent
 from src.llm_agents.portfolio_reasoning_agent import PortfolioReasoningAgent
 from src.llm_agents.risk_agent import RiskAnalysisAgent
 from src.llm_agents.strategy_agent import StrategyTuningAgent
+from src.rag.config import RAGConfig
+from src.rag.context_builder import RAGContextBuilder
 
 
 @dataclass
@@ -76,6 +78,7 @@ class MultiAgentOrchestrator:
         llm_config: LLMConfig | None = None,
         polygon_api_key: str | None = None,
         enable_strategy_tuning: bool = False,
+        rag_config: RAGConfig | None = None,
     ) -> None:
         """
         Initialize orchestrator with agents.
@@ -84,6 +87,7 @@ class MultiAgentOrchestrator:
             llm_config: LLM configuration (shared across agents).
             polygon_api_key: API key for Polygon/Massive.
             enable_strategy_tuning: Whether to run strategy tuning agent.
+            rag_config: RAG configuration (None = use defaults).
         """
         self.llm_config = llm_config or LLMConfig()
         self.polygon_api_key = polygon_api_key
@@ -92,22 +96,44 @@ class MultiAgentOrchestrator:
         # Create shared LLM client
         self.llm_client = LLMClient(self.llm_config)
         
+        # Create shared RAG context builder
+        self.rag_config = rag_config or RAGConfig()
+        self.rag_builder: RAGContextBuilder | None = None
+        if self.rag_config.enabled:
+            try:
+                self.rag_builder = RAGContextBuilder(config=self.rag_config)
+                logger.info("RAG context builder initialised")
+            except Exception as e:
+                logger.warning(f"RAG init failed (agents will run without RAG): {e}")
+        
+        # Create shared circuit breaker for all agents
+        from src.llm_agents.circuit_breaker import CircuitBreaker
+        self.circuit_breaker = CircuitBreaker()
+        
         # Initialize agents (PolygonMCPClient reads POLYGON_API_KEY from env)
         self.market_context_agent = MarketContextAgent(
             llm_config=llm_config,
             llm_client=self.llm_client,
+            rag_builder=self.rag_builder,
+            circuit_breaker=self.circuit_breaker,
         )
         self.portfolio_reasoning_agent = PortfolioReasoningAgent(
             llm_config=llm_config,
             llm_client=self.llm_client,
+            rag_builder=self.rag_builder,
+            circuit_breaker=self.circuit_breaker,
         )
         self.risk_analysis_agent = RiskAnalysisAgent(
             llm_config=llm_config,
             llm_client=self.llm_client,
+            rag_builder=self.rag_builder,
+            circuit_breaker=self.circuit_breaker,
         )
         self.strategy_tuning_agent = StrategyTuningAgent(
             llm_config=llm_config,
             llm_client=self.llm_client,
+            rag_builder=self.rag_builder,
+            circuit_breaker=self.circuit_breaker,
         )
         
         logger.info("MultiAgentOrchestrator initialized with all agents")
@@ -380,6 +406,7 @@ def create_orchestrator(
     polygon_api_key: str | None = None,
     enable_strategy_tuning: bool = False,
     provider: str = "openai",
+    rag_config: RAGConfig | None = None,
 ) -> MultiAgentOrchestrator:
     """
     Factory function to create orchestrator with configuration.
@@ -388,6 +415,7 @@ def create_orchestrator(
         polygon_api_key: API key for Polygon (reads from POLYGON_API_KEY env var if not provided).
         enable_strategy_tuning: Whether to enable strategy tuning agent.
         provider: LLM provider ("openai" or "anthropic").
+        rag_config: RAG configuration (None = use defaults with RAG enabled).
         
     Returns:
         Configured MultiAgentOrchestrator.
@@ -406,4 +434,5 @@ def create_orchestrator(
         llm_config=llm_config,
         polygon_api_key=api_key,
         enable_strategy_tuning=enable_strategy_tuning,
+        rag_config=rag_config,
     )

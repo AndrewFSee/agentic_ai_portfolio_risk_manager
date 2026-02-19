@@ -177,10 +177,16 @@ class GBMModelV2(ModelProvider):
             avg_rounds = np.mean(early_stop_rounds)
             logger.info(f"Early stopping: avg {avg_rounds:.0f} rounds (range {min(early_stop_rounds)}-{max(early_stop_rounds)})")
         
-        # Compute residual std from training predictions
-        train_preds, _ = self.predict(X)
-        residuals = y_train - train_preds
-        self._residual_std = float(np.std(residuals))
+        # Compute residual std — prefer out-of-sample (validation) over in-sample
+        if use_early_stopping:
+            val_preds_for_res, _ = self.predict(X_val)
+            residuals = y_v - val_preds_for_res
+            self._residual_std = float(np.std(residuals))
+            logger.debug(f"Residual std from validation: {self._residual_std:.4f}")
+        else:
+            train_preds, _ = self.predict(X)
+            residuals = y_train - train_preds
+            self._residual_std = float(np.std(residuals))
         
         # Compute validation metrics if available
         val_rmse = None

@@ -4,14 +4,19 @@ Constraint builder for portfolio optimization.
 Defines all portfolio constraints in CVXPY format.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import cvxpy as cp
 import numpy as np
 from loguru import logger
 
 from src.config import ConstraintConfig
+
+if TYPE_CHECKING:
+    from src.agents.base import ConstraintOverride
 
 
 @dataclass
@@ -38,24 +43,119 @@ class ConstraintBuilder:
     - Volatility target
     - Turnover constraint
     - Scenario floor (stress test)
+    - CVaR constraint (LP reformulation, Rockafellar & Uryasev 2000)
+    - Asset-class group weight limits (equity / bond / commodity)
     
     Constraints NOT fully implemented (require research):
     - Risk contribution (non-convex, uses approximation)
-    - CVaR constraint (requires LP reformulation)
     
     Attributes:
         config: Constraint configuration.
     """
     
-    def __init__(self, config: ConstraintConfig) -> None:
+    def __init__(self, config: ConstraintConfig, tickers: list[str] | None = None) -> None:
         """
         Initialize the constraint builder.
         
         Args:
             config: Constraint configuration.
+            tickers: Ordered list of ticker symbols matching weight variable indices.
         """
         self.config = config
+        self.tickers = [t.upper() for t in tickers] if tickers else []
+        self._original_config_values: dict[str, float] = {}
     
+    # ── Mapping from agent constraint names to ConstraintConfig attributes ──
+    OVERRIDE_FIELD_MAP: dict[str, str] = {
+        "gross_leverage_max": "gross_leverage_max",
+        "vol_target": "volatility_target_annual",
+        "volatility_target_annual": "volatility_target_annual",
+        "scenario_floor": "scenario_floor",
+        "max_turnover": "turnover_max",
+        "turnover_max": "turnover_max",
+        "weight_max": "weight_max",
+        "max_weight": "weight_max",
+        "weight_min": "weight_min",
+        "risk_contribution_max": "risk_contribution_max",
+        "cvar_max": "cvar_max",
+        "group_equity_max": "group_equity_max",
+        "group_bond_max": "group_bond_max",
+        "group_commodity_max": "group_commodity_max",
+    }
+
+    def apply_overrides(
+        self,
+        overrides: list[ConstraintOverride],
+        min_confidence: float = 0.6,
+        allow_loosening: bool = False,
+    ) -> list[ConstraintOverride]:
+        """
+        Temporarily patch config fields from agent constraint overrides.
+        
+        Only applies overrides that:
+          - Map to a known ConstraintConfig field
+          - Meet the minimum confidence threshold
+          - Are tightening (unless allow_loosening=True)
+        
+        Call reset_overrides() after optimize() to restore originals.
+        
+        Args:
+            overrides: List of ConstraintOverride from agents.
+            min_confidence: Minimum confidence to apply (default 0.6).
+            allow_loosening: If True, also apply loosening overrides.
+            
+        Returns:
+            List of overrides that were actually applied.
+        """
+        applied: list[ConstraintOverride] = []
+        
+        for ov in overrides:
+            # Skip per-asset overrides like "max_weight_SPY" for now
+            # (would require per-asset bounds which is a larger change)
+            field_name = self.OVERRIDE_FIELD_MAP.get(ov.constraint_name)
+            if field_name is None:
+                logger.debug(f"Override '{ov.constraint_name}' has no mapping, skipping")
+                continue
+            
+            if ov.confidence < min_confidence:
+                logger.debug(
+                    f"Override '{ov.constraint_name}' confidence {ov.confidence:.2f} "
+                    f"< {min_confidence:.2f}, skipping"
+                )
+                continue
+            
+            if not ov.is_tightening and not allow_loosening:
+                logger.debug(
+                    f"Override '{ov.constraint_name}' is loosening, skipping"
+                )
+                continue
+            
+            if not hasattr(self.config, field_name):
+                logger.warning(f"ConstraintConfig has no field '{field_name}'")
+                continue
+            
+            # Save original value (only first time for this field)
+            if field_name not in self._original_config_values:
+                self._original_config_values[field_name] = getattr(self.config, field_name)
+            
+            # Apply the override
+            old_val = getattr(self.config, field_name)
+            setattr(self.config, field_name, ov.suggested_value)
+            applied.append(ov)
+            logger.info(
+                f"Constraint override applied: {field_name} {old_val} → {ov.suggested_value} "
+                f"(confidence={ov.confidence:.2f}, reason='{ov.reason}')"
+            )
+        
+        return applied
+    
+    def reset_overrides(self) -> None:
+        """Restore all overridden config fields to their original values."""
+        for field_name, original_value in self._original_config_values.items():
+            setattr(self.config, field_name, original_value)
+            logger.debug(f"Constraint restored: {field_name} → {original_value}")
+        self._original_config_values.clear()
+
     def build_constraints(
         self,
         w: cp.Variable,
@@ -125,11 +225,23 @@ class ConstraintBuilder:
                 "Using post-optimization check instead."
             )
         
-        # 8. CVaR constraint (optional - requires research)
+        # 8. CVaR constraint (scenario-based LP reformulation)
         if self.config.cvar_enabled:
-            logger.warning(
-                "CVaR constraint requested but not implemented. "
-                "See TODO in constraints.py. Skipping."
+            if scenario_returns is not None and len(scenario_returns) > 0:
+                cvar_result = self._cvar_constraint(w, scenario_returns)
+                constraints.extend(cvar_result["constraints"])
+                if "auxiliary" in cvar_result:
+                    # Store auxiliary variables for diagnostics
+                    slacks["cvar_nu"] = cvar_result["auxiliary"]["nu"]
+            else:
+                logger.warning(
+                    "CVaR constraint enabled but no scenario returns provided. Skipping."
+                )
+        
+        # 9. Asset-class group limits
+        if self.config.group_constraints_enabled:
+            constraints.extend(
+                self._group_constraints(w, n)
             )
         
         return ConstraintBuildResult(constraints=constraints, slacks=slacks)
@@ -420,6 +532,104 @@ class ConstraintBuilder:
         
         return results
     
+    def _cvar_constraint(
+        self,
+        w: cp.Variable,
+        scenario_returns: np.ndarray,
+    ) -> dict[str, Any]:
+        """
+        CVaR constraint via LP reformulation (Rockafellar & Uryasev, 2000).
+
+        CVaR_alpha(w) <= cvar_max becomes:
+            nu + (1 / (alpha * K)) * sum_k u_k <= cvar_max
+            u_k >= -r_k' w - nu,  for all k
+            u_k >= 0,             for all k
+
+        Args:
+            w: CVXPY weight variable (n,).
+            scenario_returns: Shape (K, n) scenario return matrix.
+
+        Returns:
+            Dict with 'constraints' list and 'auxiliary' dict containing nu.
+        """
+        alpha = self.config.cvar_alpha
+        cvar_max = self.config.cvar_max
+        K = scenario_returns.shape[0]
+
+        nu = cp.Variable(name="cvar_nu")        # VaR threshold
+        u = cp.Variable(K, nonneg=True, name="cvar_u")  # auxiliary losses
+
+        constraints: list[Any] = []
+        for k in range(K):
+            r_k = scenario_returns[k]            # (n,)
+            constraints.append(u[k] >= -r_k @ w - nu)
+        # u >= 0 is enforced by nonneg=True
+
+        # CVaR (loss space) <= -cvar_max  (negate because cvar_max is in return space)
+        # e.g. cvar_max=-0.05 means max 5% loss → -cvar_max=0.05
+        constraints.append(
+            nu + (1.0 / (alpha * K)) * cp.sum(u) <= -cvar_max
+        )
+
+        logger.debug(
+            "CVaR constraint: alpha={}, cvar_max={}, K={}",
+            alpha, cvar_max, K,
+        )
+        return {
+            "constraints": constraints,
+            "auxiliary": {"nu": nu, "u": u},
+        }
+
+    def _group_constraints(
+        self,
+        w: cp.Variable,
+        n: int,
+    ) -> list[Any]:
+        """
+        Asset-class group weight limits.
+
+        For each group (equity, bond, commodity), enforce
+        sum(w_i for i in group) <= group_max.
+
+        Requires self.tickers to map ticker names -> weight indices.
+
+        Args:
+            w: Weight variable.
+            n: Number of assets.
+
+        Returns:
+            List of CVXPY constraints.
+        """
+        if not self.tickers:
+            logger.warning(
+                "Group constraints enabled but no tickers provided to "
+                "ConstraintBuilder. Skipping."
+            )
+            return []
+
+        constraints: list[Any] = []
+        groups = [
+            (self.config.group_equity_tickers, self.config.group_equity_max, "equity"),
+            (self.config.group_bond_tickers, self.config.group_bond_max, "bond"),
+            (self.config.group_commodity_tickers, self.config.group_commodity_max, "commodity"),
+        ]
+
+        for group_tickers, group_max, label in groups:
+            indices = [
+                i for i, t in enumerate(self.tickers)
+                if t in [g.upper() for g in group_tickers]
+            ]
+            if not indices:
+                logger.debug("Group '{}': no matching tickers found.", label)
+                continue
+            constraints.append(cp.sum(w[indices]) <= group_max)
+            logger.debug(
+                "Group '{}' constraint: indices={}, max={}",
+                label, indices, group_max,
+            )
+
+        return constraints
+
     def _compute_risk_contributions(
         self,
         weights: np.ndarray,
@@ -465,24 +675,16 @@ class ConstraintBuilder:
 #
 #    See: docs/gpt_researcher.md for research protocol
 #
-# 2. CVaR Constraint
-#    CVaR can be formulated as:
-#    CVaR_α = min_ν { ν + (1/α) * E[max(0, -r'w - ν)] }
-#
-#    For scenario-based:
-#    CVaR_α <= c  becomes:
-#    ν + (1/(α*K)) * Σ_k u_k <= c
-#    u_k >= -r_k'w - ν
-#    u_k >= 0
-#
-#    This is an LP if we have discrete scenarios.
-#
-#    See: Rockafellar & Uryasev (2000), "Optimization of CVaR"
+# 2. CVaR Constraint — IMPLEMENTED (see _cvar_constraint)
+#    Uses LP reformulation: Rockafellar & Uryasev (2000).
 #
 # 3. Correlation Constraint
 #    corr(portfolio, SPY) = cov(port, SPY) / (σ_port * σ_SPY)
 #
 #    This is also a ratio and non-convex.
 #    Could use linearization or penalty approach.
+#
+# 4. Asset-class Group Constraints — IMPLEMENTED (see _group_constraints)
+#    Simple linear sum constraints per asset class.
 #
 # =============================================================================

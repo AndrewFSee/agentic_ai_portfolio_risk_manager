@@ -69,7 +69,7 @@ class UniverseConfig(BaseModel):
     """ETF universe configuration."""
     
     tickers: list[str] = Field(
-        default=["SPY", "QQQ", "GLD", "TLT", "IEF"],
+        default=["SPY", "QQQ", "VEA", "EEM", "IWM", "GLD", "DBC", "TLT", "IEF", "TIP"],
         description="List of ETF tickers in the universe"
     )
     reference_asset: str = Field(
@@ -85,6 +85,10 @@ class UniverseConfig(BaseModel):
     cash_ticker: str = Field(
         default="CASH",
         description="Name for the synthetic cash asset."
+    )
+    cash_yield_ticker: str = Field(
+        default="^IRX",
+        description="Yahoo Finance ticker for risk-free rate (annualised %). ^IRX = 13-week T-Bill."
     )
     
     @field_validator("tickers")
@@ -136,9 +140,32 @@ class DrawdownConfig(BaseModel):
 
 
 class MacroConfig(BaseModel):
-    """Macro feature configuration (placeholder)."""
+    """Macro feature configuration."""
     
     enabled: bool = False
+    vix_proxy_enabled: bool = Field(
+        default=True,
+        description="Add realised-vol ratio as VIX proxy (5d vol / 63d vol)."
+    )
+    yield_curve_slope_enabled: bool = Field(
+        default=True,
+        description="Add TLT-IEF momentum spread as yield-curve slope proxy."
+    )
+    yield_curve_window: int = Field(
+        default=26,
+        ge=4,
+        description="Rolling window (weeks) for yield-curve slope proxy."
+    )
+    vix_short_window: int = Field(
+        default=4,
+        ge=2,
+        description="Short vol window for VIX proxy (weeks)."
+    )
+    vix_long_window: int = Field(
+        default=52,
+        ge=12,
+        description="Long vol window for VIX proxy (weeks)."
+    )
 
 
 class FeatureSetType(str, Enum):
@@ -242,23 +269,50 @@ class RegimeConfig(BaseModel):
     
     enabled: bool = Field(default=True, description="Enable regime detection")
     
-    # HMM settings
+    # Detector type: "bocpd" (default) or "hmm" (legacy)
+    detector: str = Field(default="bocpd", description="Detector type: bocpd or hmm")
+    
+    # --- BOCPD settings (default detector) ---
+    bocpd_hazard: float = Field(default=1.0/26.0, description="BOCPD hazard rate (1/expected_run_length_weeks)")
+    bocpd_use_dynamic_hazard: bool = Field(default=True, description="Enable volatility-adaptive hazard")
+    bocpd_hazard_min: float = Field(default=1.0/52.0, description="Min hazard (dynamic)")
+    bocpd_hazard_max: float = Field(default=1.0/8.0, description="Max hazard (dynamic)")
+    bocpd_hazard_vol_window: int = Field(default=4, description="Hazard vol window (weeks)")
+    bocpd_hazard_vol_z_window: int = Field(default=26, description="Hazard vol z-score window")
+    bocpd_use_volatility_scaling: bool = Field(default=True, description="Scale input by rolling vol")
+    bocpd_vol_scale_window: int = Field(default=4, description="Vol scaling window (weeks)")
+    bocpd_mu0: float = Field(default=0.0, description="NIG prior mean")
+    bocpd_kappa0: float = Field(default=0.1, description="NIG prior precision scaling")
+    bocpd_alpha0: float = Field(default=2.0, description="NIG prior shape")
+    bocpd_beta0: float = Field(default=2.0, description="NIG prior rate")
+    bocpd_erl_stress: float = Field(default=4.0, description="ERL below this = stress")
+    bocpd_erl_risk_off: float = Field(default=8.0, description="ERL below this = risk_off")
+    bocpd_erl_sideways: float = Field(default=16.0, description="ERL below this = sideways")
+    bocpd_cp_shift_mild: float = Field(default=0.10, description="cp_prob for mild shift")
+    bocpd_cp_shift_moderate: float = Field(default=0.25, description="cp_prob for moderate shift")
+    bocpd_cp_shift_severe: float = Field(default=0.50, description="cp_prob for severe shift")
+    bocpd_max_run_length: int = Field(default=200, description="Max tracked run length")
+    
+    # --- Legacy HMM settings (used when detector=hmm) ---
     hmm_n_regimes: int = Field(default=3, ge=2, le=5, description="Number of HMM regimes")
     hmm_lookback_weeks: int = Field(default=104, description="HMM lookback window (weeks)")
     hmm_min_observations: int = Field(default=52, description="Minimum observations for HMM")
     
-    # Wasserstein shift detector settings
+    # --- Legacy Wasserstein settings (used when detector=hmm) ---
     wasserstein_short_window: int = Field(default=12, description="Short window for Wasserstein")
     wasserstein_long_window: int = Field(default=52, description="Long window for Wasserstein")
     wasserstein_z_threshold: float = Field(default=2.0, description="Z-score threshold for shift")
     
-    # Risk adjustments
+    # Risk adjustments (shared by all detectors)
     risk_on_vol_scale: float = Field(default=1.0, ge=0.5, le=1.5)
-    sideways_vol_scale: float = Field(default=0.9, ge=0.5, le=1.2)
-    risk_off_vol_scale: float = Field(default=0.7, ge=0.3, le=1.0)
-    stress_vol_scale: float = Field(default=0.5, ge=0.2, le=0.8)
+    sideways_vol_scale: float = Field(default=0.95, ge=0.5, le=1.2)
+    risk_off_vol_scale: float = Field(default=0.75, ge=0.3, le=1.0)
+    stress_vol_scale: float = Field(default=0.55, ge=0.2, le=0.8)
     
-    high_entropy_shrinkage: float = Field(default=1.5, ge=1.0, le=3.0)
+    high_entropy_shrinkage: float = Field(default=1.2, ge=1.0, le=3.0)
+    
+    # BOCPD features for models
+    bocpd_features_enabled: bool = Field(default=True, description="Add BOCPD features to model inputs")
 
 
 class FeatureConfig(BaseModel):
@@ -337,6 +391,13 @@ class GBMConfig(BaseModel):
     monotonic_constraints: dict[str, int] = Field(default_factory=dict)
     uncertainty_method: UncertaintyMethod = Field(default=UncertaintyMethod.ENSEMBLE)
     uncertainty_n_estimators: int = Field(default=10, ge=2)
+    sample_weight_decay: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.1,
+        description="Exponential decay rate for sample weighting. "
+        "0 = uniform, 0.01 = ~60% weight on most-recent half of data."
+    )
 
 
 class KalmanConfig(BaseModel):
@@ -444,6 +505,49 @@ class SignalConfig(BaseModel):
     uncertainty_shrinkage_k: float = Field(default=1.0, ge=0)
     mu_clip_std: float = Field(default=3.0, gt=0)
     
+    # Cross-sectional normalization
+    cross_sectional_zscore: bool = Field(
+        default=False,
+        description="Z-score mu across assets before sending to optimizer."
+    )
+    zscore_preserve_scale: bool = Field(
+        default=True,
+        description="After z-scoring, rescale to match original mean absolute mu."
+    )
+    
+    # Signal decay between rebalances
+    signal_decay_enabled: bool = Field(
+        default=False,
+        description="Blend held weights toward equal-weight at skipped rebalance dates."
+    )
+    signal_decay_halflife_weeks: float = Field(
+        default=8.0,
+        gt=0,
+        description="Half-life (weeks) for blending toward equal-weight when not rebalancing."
+    )
+    
+    # Asset screening (drop low-conviction assets before optimization)
+    asset_screen_enabled: bool = Field(
+        default=False,
+        description="Screen out low-conviction assets before optimization. "
+                    "Screened assets get mu set to large negative so optimizer avoids them."
+    )
+    asset_screen_method: str = Field(
+        default="below_median",
+        description="Screening method: 'below_median' (drop below cross-sectional median mu), "
+                    "'below_cash' (drop below CASH mu), 'bottom_k' (drop worst k assets)."
+    )
+    asset_screen_bottom_k: int = Field(
+        default=3,
+        ge=1,
+        description="Number of worst assets to drop when method='bottom_k'."
+    )
+    asset_screen_min_assets: int = Field(
+        default=4,
+        ge=2,
+        description="Minimum number of (non-CASH) assets to keep after screening."
+    )
+
     # ForecastAggregator settings
     use_forecast_aggregator: bool = Field(
         default=True,
@@ -677,7 +781,43 @@ class ConstraintConfig(BaseModel):
     # CVaR
     cvar_enabled: bool = Field(default=False)
     cvar_alpha: float = Field(default=0.05, gt=0, lt=1)
-    cvar_max: float = Field(default=-0.10, le=0)
+    cvar_max: float = Field(default=-0.05, le=0)
+    
+    # Asset-class group limits
+    group_constraints_enabled: bool = Field(
+        default=False,
+        description="Enable asset-class group weight limits."
+    )
+    group_equity_tickers: list[str] = Field(
+        default=["SPY", "QQQ", "VEA", "EEM", "IWM"],
+        description="Tickers classified as equities."
+    )
+    group_equity_max: float = Field(
+        default=0.65,
+        ge=0,
+        le=1.0,
+        description="Max combined weight for equity group."
+    )
+    group_bond_tickers: list[str] = Field(
+        default=["TLT", "IEF", "TIP"],
+        description="Tickers classified as bonds."
+    )
+    group_bond_max: float = Field(
+        default=0.55,
+        ge=0,
+        le=1.0,
+        description="Max combined weight for bond group."
+    )
+    group_commodity_tickers: list[str] = Field(
+        default=["GLD", "DBC"],
+        description="Tickers classified as commodities."
+    )
+    group_commodity_max: float = Field(
+        default=0.35,
+        ge=0,
+        le=1.0,
+        description="Max combined weight for commodity group."
+    )
     
     def get_weight_bounds(self) -> tuple[float, float]:
         """Return (min, max) weight bounds based on long_short setting."""
@@ -705,6 +845,13 @@ class OptimizerConfig(BaseModel):
         default=50.0,
         ge=0,
         description="Penalty for turnover constraint slack. Higher = prefer hard constraint.",
+    )
+    
+    # Realized transaction cost deduction (for honest performance reporting)
+    realized_slippage_bps: float = Field(
+        default=3.0,
+        ge=0,
+        description="One-way slippage in bps deducted from realized returns per unit turnover."
     )
 
 
@@ -840,6 +987,22 @@ class AgentsConfig(BaseModel):
         description="Timeout in milliseconds per agent execution."
     )
     
+    # LLM agent orchestration (optional, runs after rule-based agents)
+    enable_llm_agents: bool = Field(
+        default=False,
+        description="Enable LLM-based multi-agent orchestrator (requires OPENAI_API_KEY)."
+    )
+    
+    llm_provider: str = Field(
+        default="openai",
+        description="LLM provider for agent orchestration ('openai' or 'anthropic')."
+    )
+    
+    enable_strategy_tuning: bool = Field(
+        default=False,
+        description="Enable strategy tuning LLM agent (requires backtest results)."
+    )
+    
     # Regime agent settings
     regime_spy_trend_window: int = Field(
         default=13,
@@ -942,6 +1105,59 @@ class LoggingConfig(BaseModel):
     report_format: list[Literal["json", "markdown"]] = ["json", "markdown"]
 
 
+class RAGSettings(BaseModel):
+    """RAG (Retrieval-Augmented Generation) configuration."""
+
+    enabled: bool = Field(default=True, description="Master switch for RAG")
+    enable_books: bool = Field(default=True, description="Enable books vectorstore retrieval")
+    enable_decisions: bool = Field(default=True, description="Enable decision-trace retrieval")
+
+    # Paths
+    books_index_dir: Path = Field(
+        default=Path(r"C:\Users\Andrew\projects\agentic_ai_trader\db\vectorstore"),
+        description="Path to the LlamaIndex books vectorstore",
+    )
+    decision_store_dir: Path = Field(
+        default=Path("data/rag/decisions"),
+        description="Path to the ChromaDB decision store directory",
+    )
+    decision_collection_name: str = Field(
+        default="decision_traces",
+        description="ChromaDB collection name for decision traces",
+    )
+
+    # Embedding settings (must match the books index)
+    embed_model: str = Field(default="text-embedding-3-large")
+    embed_dimensions: int = Field(default=1536)
+
+    # Retrieval parameters
+    books_top_k: int = Field(default=4, ge=1, le=20)
+    decisions_top_k: int = Field(default=3, ge=1, le=20)
+    score_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+    book_categories: list[str] | None = Field(
+        default=None,
+        description="Categories to include (null = all)",
+    )
+
+    def to_rag_config(self) -> Any:
+        """Convert to the dataclass RAGConfig used by the RAG module."""
+        from src.rag.config import RAGConfig
+        return RAGConfig(
+            books_index_dir=self.books_index_dir,
+            decision_store_dir=self.decision_store_dir,
+            decision_collection_name=self.decision_collection_name,
+            embed_model=self.embed_model,
+            embed_dimensions=self.embed_dimensions,
+            books_top_k=self.books_top_k,
+            decisions_top_k=self.decisions_top_k,
+            score_threshold=self.score_threshold,
+            book_categories=self.book_categories,
+            enabled=self.enabled,
+            enable_books=self.enable_books,
+            enable_decisions=self.enable_decisions,
+        )
+
+
 # =============================================================================
 # MAIN SETTINGS
 # =============================================================================
@@ -964,6 +1180,7 @@ class Settings(BaseModel):
     regime: RegimeConfig = Field(default_factory=RegimeConfig)
     exposure_gating: ExposureGatingConfig = Field(default_factory=ExposureGatingConfig)
     adaptive_rebalance: AdaptiveRebalanceConfig = Field(default_factory=AdaptiveRebalanceConfig)
+    rag: RAGSettings = Field(default_factory=RAGSettings)
     
     @property
     def n_assets(self) -> int:

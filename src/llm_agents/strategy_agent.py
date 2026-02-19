@@ -13,6 +13,7 @@ from loguru import logger
 from src.agents.base import AgentContext
 from src.llm_agents.base import LLMAgent, LLMAgentResult
 from src.llm_agents.client import LLMConfig, LLMClient
+from src.rag.context_builder import RAGContextBuilder
 
 
 class StrategyTuningAgent(LLMAgent):
@@ -32,8 +33,10 @@ class StrategyTuningAgent(LLMAgent):
         self,
         llm_config: LLMConfig | None = None,
         llm_client: LLMClient | None = None,
+        rag_builder: RAGContextBuilder | None = None,
+        circuit_breaker: Any | None = None,
     ) -> None:
-        super().__init__(llm_config, llm_client)
+        super().__init__(llm_config, llm_client, rag_builder=rag_builder, circuit_breaker=circuit_breaker)
     
     def validate_context(self, context: AgentContext) -> bool:
         """Strategy tuning doesn't require tickers - just config and results."""
@@ -50,6 +53,7 @@ class StrategyTuningAgent(LLMAgent):
     @property
     def system_prompt(self) -> str:
         return """You are a Quantitative Strategy AI specializing in portfolio optimization tuning.
+You MUST respond with a JSON object (no markdown, no extra text).
 
 Your role is to:
 1. Analyze backtest performance across different time periods
@@ -58,38 +62,28 @@ Your role is to:
 4. Explain trade-offs between different settings
 
 Key parameters you can tune:
-- momentum_weight: Weight on momentum signals (0-1)
-- volatility_weight: Weight on low-vol factor (0-1)
-- mean_reversion_weight: Weight on mean reversion (0-1)
-- regime_enabled: Whether to use regime detection
-- max_position_size: Maximum weight per position
-- min_position_size: Minimum weight per position
-- target_volatility: Target portfolio volatility
-- rebalance_threshold: Minimum change for rebalance
+- momentum_weight, volatility_weight, mean_reversion_weight (0-1)
+- regime_enabled (true/false)
+- max_position_size, min_position_size, target_volatility
+- rebalance_threshold
 
-When suggesting changes, consider:
-- Overfitting risk (simple is better)
-- Regime dependence (will it work in different markets?)
-- Transaction costs (more trading = more costs)
-- Robustness (small changes shouldn't break it)
+Respond with this JSON schema:
+{
+  "performance_analysis": "<what the numbers tell us>",
+  "key_insights": "<what's working and what's not>",
+  "param_suggestions": [
+    {
+      "name": "<parameter name>",
+      "from_value": <current value>,
+      "to_value": <suggested value>,
+      "rationale": "<reason for change>"
+    }
+  ],
+  "trade_offs": "<risks of these changes>",
+  "confidence": "low" | "moderate" | "high"
+}
 
-Format your response as:
-
-## Performance Analysis
-[What the numbers tell us]
-
-## Key Insights
-[What's working, what's not]
-
-## Recommended Changes
-For each change:
-PARAM: {name} | FROM: {value} | TO: {value} | RATIONALE: {reason}
-
-## Trade-offs
-[What are the risks of these changes]
-
-## Confidence Assessment
-[How confident are you, and why]"""
+Focus on robust changes that will generalize well, not overfit to past data."""
     
     def _build_task_prompt(
         self,
@@ -173,31 +167,92 @@ Focus on robust changes that will generalize well, not overfit to past data."""
 
         return prompt
     
+    @property
+    def json_mode(self) -> bool:
+        return True
+    
     def _parse_response(
         self,
         content: str,
         context: AgentContext,
     ) -> tuple[dict[str, Any], str, float]:
-        """Parse the strategy tuning response."""
+        """Parse the structured JSON strategy tuning response."""
         import re
         
-        # Extract parameter suggestions
+        # Try JSON parsing first (structured output mode)
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            logger.warning("Strategy agent response was not valid JSON, falling back to regex parsing")
+            return self._parse_response_legacy(content, context)
+        
+        # Extract parameter suggestions from JSON
+        param_suggestions = []
+        for s in data.get("param_suggestions", []):
+            from_val = s.get("from_value")
+            to_val = s.get("to_value")
+            # Coerce types
+            if isinstance(from_val, str):
+                try:
+                    from_val = float(from_val)
+                except ValueError:
+                    from_val = from_val.lower() == "true" if from_val.lower() in ("true", "false") else from_val
+            if isinstance(to_val, str):
+                try:
+                    to_val = float(to_val)
+                except ValueError:
+                    to_val = to_val.lower() == "true" if to_val.lower() in ("true", "false") else to_val
+            
+            param_suggestions.append({
+                "name": s.get("name", ""),
+                "from_value": from_val,
+                "to_value": to_val,
+                "rationale": s.get("rationale", ""),
+            })
+        
+        # Extract confidence level
+        confidence_str = data.get("confidence", "moderate").lower()
+        confidence_map = {"high": 0.85, "moderate": 0.7, "low": 0.5}
+        confidence = confidence_map.get(confidence_str, 0.7)
+        
+        outputs = {
+            "analysis": data.get("performance_analysis", content),
+            "key_insights": data.get("key_insights", ""),
+            "param_suggestions": param_suggestions,
+            "num_suggestions": len(param_suggestions),
+            "trade_offs": data.get("trade_offs", ""),
+        }
+        
+        # Generate rationale
+        if param_suggestions:
+            params = [s["name"] for s in param_suggestions[:3]]
+            rationale = f"Suggested {len(param_suggestions)} changes: {', '.join(params)}"
+        else:
+            rationale = "No specific parameter changes suggested"
+        
+        return outputs, rationale, confidence
+    
+    def _parse_response_legacy(
+        self,
+        content: str,
+        context: AgentContext,
+    ) -> tuple[dict[str, Any], str, float]:
+        """Legacy regex-based parser as fallback."""
+        import re
+        
         param_suggestions = []
         param_pattern = r'PARAM:\s*(\w+)\s*\|\s*FROM:\s*([\w.]+)\s*\|\s*TO:\s*([\w.]+)\s*\|\s*RATIONALE:\s*(.+?)(?=\n|$)'
         matches = re.findall(param_pattern, content, re.IGNORECASE)
         
         for name, from_val, to_val, rationale in matches:
-            # Try to parse numeric values
             try:
                 from_parsed = float(from_val)
             except ValueError:
                 from_parsed = from_val.strip().lower() == 'true' if from_val.strip().lower() in ('true', 'false') else from_val.strip()
-            
             try:
                 to_parsed = float(to_val)
             except ValueError:
                 to_parsed = to_val.strip().lower() == 'true' if to_val.strip().lower() in ('true', 'false') else to_val.strip()
-            
             param_suggestions.append({
                 "name": name.strip(),
                 "from_value": from_parsed,
@@ -205,12 +260,9 @@ Focus on robust changes that will generalize well, not overfit to past data."""
                 "rationale": rationale.strip(),
             })
         
-        # Extract confidence level
-        confidence = 0.7  # Default
+        confidence = 0.7
         if "high confidence" in content.lower():
             confidence = 0.85
-        elif "moderate confidence" in content.lower():
-            confidence = 0.7
         elif "low confidence" in content.lower():
             confidence = 0.5
         
@@ -220,7 +272,6 @@ Focus on robust changes that will generalize well, not overfit to past data."""
             "num_suggestions": len(param_suggestions),
         }
         
-        # Generate rationale
         if param_suggestions:
             params = [s["name"] for s in param_suggestions[:3]]
             rationale = f"Suggested {len(param_suggestions)} changes: {', '.join(params)}"

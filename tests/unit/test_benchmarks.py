@@ -323,10 +323,11 @@ class TestRunAllBenchmarks:
             sample_returns,
         )
         
-        assert len(results) == 3
+        assert len(results) == 4
         assert "equal_weight" in results
         assert "60_40_proxy" in results
         assert "risk_parity_simple" in results
+        assert "spy_buy_hold" in results
     
     def test_all_results_have_weights(
         self,
