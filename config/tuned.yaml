@@ -339,7 +339,7 @@ rag:
   enabled: true
   enable_books: true
   enable_decisions: true
-  books_index_dir: "C:\\Users\\Andrew\\projects\\agentic_ai_trader\\db\\vectorstore"
+  books_index_dir: "../agentic_ai_trader/db/vectorstore"
   decision_store_dir: "data/rag/decisions"
   decision_collection_name: "decision_traces"
   embed_model: "text-embedding-3-large"

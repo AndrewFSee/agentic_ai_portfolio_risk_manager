@@ -1114,7 +1114,7 @@ class RAGSettings(BaseModel):
 
     # Paths
     books_index_dir: Path = Field(
-        default=Path(r"C:\Users\Andrew\projects\agentic_ai_trader\db\vectorstore"),
+        default=Path(__file__).resolve().parents[3] / "agentic_ai_trader" / "db" / "vectorstore",
         description="Path to the LlamaIndex books vectorstore",
     )
     decision_store_dir: Path = Field(

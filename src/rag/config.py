@@ -30,8 +30,8 @@ class RAGConfig:
     """
 
     # ── Books vectorstore ────────────────────────────────────────────────
-    books_index_dir: str | Path = Path(
-        r"C:\Users\Andrew\projects\agentic_ai_trader\db\vectorstore"
+    books_index_dir: str | Path = (
+        Path(__file__).resolve().parents[3] / "agentic_ai_trader" / "db" / "vectorstore"
     )
 
     # ── Decision store ───────────────────────────────────────────────────
